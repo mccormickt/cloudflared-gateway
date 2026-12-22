@@ -6,7 +6,6 @@ import (
 )
 
 // +kubebuilder:object:root=true
-// +kubebuilder:subresource:status
 // +kubebuilder:resource:categories=cloudflare
 //
 // CloudflareTunnelConfig customizes the cloudflared Deployment a Gateway runs.
@@ -18,8 +17,6 @@ type CloudflareTunnelConfig struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              CloudflareTunnelConfigSpec `json:"spec"`
-	// +optional
-	Status CloudflareTunnelConfigStatus `json:"status,omitempty"`
 }
 
 type CloudflareTunnelConfigSpec struct {
@@ -66,14 +63,6 @@ type CloudflareTunnelConfigSpec struct {
 	// Affinity sets scheduling affinity for the cloudflared pods.
 	// +optional
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
-}
-
-type CloudflareTunnelConfigStatus struct {
-	// Conditions describe the current state of the config.
-	// +listType=map
-	// +listMapKey=type
-	// +optional
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true

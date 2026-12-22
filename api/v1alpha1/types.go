@@ -12,7 +12,7 @@ import (
 // CloudflareAccessPolicy is a Direct Attached Policy (per GEP-713) that
 // configures Cloudflare Access JWT enforcement on targeted Gateway API resources.
 // It uses the Policy Attachment pattern with targetRefs to specify which
-// Gateway, HTTPRoute, or Service resources should have Access enforcement.
+// Gateway, HTTPRoute, or GRPCRoute resources should have Access enforcement.
 type CloudflareAccessPolicy struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -23,7 +23,7 @@ type CloudflareAccessPolicy struct {
 
 type CloudflareAccessPolicySpec struct {
 	// TargetRefs identifies the Gateway API resources this policy applies to.
-	// Supported kinds: Gateway, HTTPRoute, GRPCRoute, Service.
+	// Supported kinds: Gateway, HTTPRoute, GRPCRoute.
 	//
 	// When targeting a Gateway, all routes attached to it get Access enforcement.
 	// When targeting a route, only that route's ingress rules get Access enforcement.
