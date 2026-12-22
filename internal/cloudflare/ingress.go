@@ -11,18 +11,21 @@ import (
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
+type tunnelTokenPayload struct {
+	AccountTag   string `json:"a"`
+	TunnelID     string `json:"t"`
+	TunnelSecret []byte `json:"s"`
+}
+
 // BuildTunnelToken assembles the cloudflared tunnel token.
 // Format: base64(json({"a": accountID, "t": tunnelID, "s": base64(secret)}))
 func BuildTunnelToken(accountID, tunnelID string, secret []byte) string {
-	payload := map[string]string{
-		"a": accountID,
-		"t": tunnelID,
-		"s": base64.StdEncoding.EncodeToString(secret),
-	}
-	jsonBytes, err := json.Marshal(payload)
-	if err != nil {
-		panic("BUG: failed to marshal tunnel token payload: " + err.Error())
-	}
+	// encoding/json base64-encodes []byte fields and cannot fail on a flat struct of strings and bytes.
+	jsonBytes, _ := json.Marshal(tunnelTokenPayload{
+		AccountTag:   accountID,
+		TunnelID:     tunnelID,
+		TunnelSecret: secret,
+	})
 	return base64.StdEncoding.EncodeToString(jsonBytes)
 }
 
@@ -55,8 +58,7 @@ func BuildIngressRules(routes []gwapiv1.HTTPRoute, resolve BackendResolver) []Bu
 			originReq := buildOriginRequest(extractHostRewrite(rule.Filters))
 
 			// Map HTTPRoute BackendRequest timeout to Cloudflare connectTimeout.
-			// Gateway API admission should prevent invalid durations, so parse
-			// errors are logged but not propagated.
+			// Gateway API admission validates durations, so invalid values are ignored.
 			if rule.Timeouts != nil && rule.Timeouts.BackendRequest != nil {
 				if timeout, err := parseGatewayDuration(string(*rule.Timeouts.BackendRequest)); err == nil {
 					if originReq == nil {
@@ -82,7 +84,6 @@ func BuildIngressRules(routes []gwapiv1.HTTPRoute, resolve BackendResolver) []Bu
 // Every rule gets http2Origin=true since gRPC requires HTTP/2.
 func BuildGRPCIngressRules(routes []gwapiv1.GRPCRoute, resolve BackendResolver) []BuiltRule {
 	var rules []BuiltRule
-	http2 := true
 
 	for i := range routes {
 		route := &routes[i]
@@ -91,7 +92,7 @@ func BuildGRPCIngressRules(routes []gwapiv1.GRPCRoute, resolve BackendResolver) 
 		for ri := range route.Spec.Rules {
 			rule := &route.Spec.Rules[ri]
 			service, backendOrigin, _ := grpcBackendRefToService(rule.BackendRefs, routeNS, resolve)
-			originReq := MergeOriginRequest(&OriginRequest{HTTP2Origin: &http2}, backendOrigin)
+			originReq := MergeOriginRequest(&OriginRequest{HTTP2Origin: new(true)}, backendOrigin)
 			matches := extractGRPCMatches(rule.Matches)
 			rules = append(rules, fanOutHTTPFamily("GRPCRoute", route.Name, routeNS, route.CreationTimestamp.Time, ri, route.Spec.Hostnames, service, originReq, matches)...)
 		}
@@ -119,8 +120,7 @@ func BuildTLSIngressRules(routes []gwapiv1.TLSRoute, resolve BackendResolver) []
 				// TLS-derived origin, so the external hostname's TLS mode governs.
 				origin := backendOrigin
 				if !external {
-					noTLSVerify := true
-					origin = &OriginRequest{NoTLSVerify: &noTLSVerify}
+					origin = &OriginRequest{NoTLSVerify: new(true)}
 				}
 				exact, length := hostnameSpecificity(host)
 				rules = append(rules, BuiltRule{
