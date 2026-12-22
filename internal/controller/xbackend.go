@@ -339,8 +339,7 @@ func translateXBackend(xb *apisxv1alpha1.XBackend, routeKind string) (cfclient.R
 	origin := &cfclient.OriginRequest{}
 	switch proto {
 	case apisxv1alpha1.BackendProtocolHTTP2, apisxv1alpha1.BackendProtocolGRPC:
-		t := true
-		origin.HTTP2Origin = &t
+		origin.HTTP2Origin = new(true)
 	}
 
 	scheme := "http"
@@ -375,8 +374,7 @@ func translateXBackend(xb *apisxv1alpha1.XBackend, routeKind string) (cfclient.R
 			}
 			// Certificate verification uses the backend's validation hostname,
 			// not the incoming request hostname or an origin policy override.
-			disabled := false
-			origin.MatchSNIToHost = &disabled
+			origin.MatchSNIToHost = new(false)
 			if h := string(xb.Spec.TLS.Validation.Hostname); h != "" {
 				origin.OriginServerName = &h
 			}
