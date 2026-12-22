@@ -7,32 +7,73 @@ import (
 	cfv1alpha1 "github.com/mccormickt/cloudflared-gateway/api/v1alpha1"
 	cfclient "github.com/mccormickt/cloudflared-gateway/internal/cloudflare"
 
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-// applyAccessPolicies looks up CloudflareAccessPolicy resources that target
-// the given Gateway or its routes (via GEP-713 Policy Attachment targetRefs) and
-// sets originRequest.access on matching ingress rules by route identity. A
-// Gateway-level policy wins over route-level and applies to every rule (covering
-// all HTTP-family route kinds, including gRPC); otherwise each rule is matched to
-// a policy targeting its own route.
-func (r *GatewayReconciler) applyAccessPolicies(ctx context.Context, rules []cfclient.BuiltRule, gw *gwapiv1.Gateway) ([]cfclient.BuiltRule, error) {
-	var policyList cfv1alpha1.CloudflareAccessPolicyList
-	if err := r.Client.List(ctx, &policyList, client.InNamespace(gw.Namespace)); err != nil {
-		return nil, fmt.Errorf("listing CloudflareAccessPolicy resources: %w", err)
-	}
-	if len(policyList.Items) == 0 {
-		return rules, nil
+// listAccessPolicies returns all CloudflareAccessPolicy resources across the
+// given namespaces plus any policies carrying an ancestor entry for gw (so stale
+// ancestor entries are pruned even after the last route in a namespace detaches).
+func (r *GatewayReconciler) listAccessPolicies(ctx context.Context, gw *gwapiv1.Gateway, namespaces []string) ([]cfv1alpha1.CloudflareAccessPolicy, error) {
+	seen := map[types.NamespacedName]bool{}
+	var out []cfv1alpha1.CloudflareAccessPolicy
+	appendUnique := func(items []cfv1alpha1.CloudflareAccessPolicy) {
+		for i := range items {
+			key := client.ObjectKeyFromObject(&items[i])
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, items[i])
+			}
+		}
 	}
 
-	gatewayAccessCfg := findAccessConfigForTarget(policyList.Items, gwapiv1.GroupName, "Gateway", gw.Name)
+	if !r.indexed {
+		var policyList cfv1alpha1.CloudflareAccessPolicyList
+		if err := r.Client.List(ctx, &policyList); err != nil {
+			return nil, fmt.Errorf("listing CloudflareAccessPolicy resources: %w", err)
+		}
+		appendUnique(policyList.Items)
+		return out, nil
+	}
+
+	for _, ns := range namespaces {
+		var policyList cfv1alpha1.CloudflareAccessPolicyList
+		if err := r.Client.List(ctx, &policyList, client.InNamespace(ns)); err != nil {
+			return nil, fmt.Errorf("listing CloudflareAccessPolicy resources in %s: %w", ns, err)
+		}
+		appendUnique(policyList.Items)
+	}
+	if gw != nil {
+		var staleList cfv1alpha1.CloudflareAccessPolicyList
+		if err := r.Client.List(ctx, &staleList, &client.ListOptions{
+			FieldSelector: fields.OneTermEqualSelector(policyAncestorGatewayIndex, gw.Namespace+"/"+gw.Name),
+		}); err != nil {
+			return nil, fmt.Errorf("listing CloudflareAccessPolicy ancestors for %s/%s: %w", gw.Namespace, gw.Name, err)
+		}
+		appendUnique(staleList.Items)
+	}
+	return out, nil
+}
+
+// applyAccessPolicies sets originRequest.access on matching ingress rules by
+// route identity (namespace/kind/name). A Gateway-level policy in gw.Namespace
+// wins over route-level policies; otherwise each rule matches a policy in its
+// own namespace.
+func applyAccessPolicies(policies []cfv1alpha1.CloudflareAccessPolicy, rules []cfclient.BuiltRule, gw *gwapiv1.Gateway) []cfclient.BuiltRule {
+	if len(policies) == 0 {
+		return rules
+	}
+
+	gatewayAccessCfg := findAccessConfigForTarget(policies, gw.Namespace, gwapiv1.GroupName, "Gateway", gw.Name)
 
 	for i := range rules {
 		cfg := gatewayAccessCfg
 		if cfg == nil {
-			cfg = findAccessConfigForTarget(policyList.Items, gwapiv1.GroupName, rules[i].RouteKind, rules[i].RouteName)
+			cfg = findAccessConfigForTarget(policies, rules[i].RouteNamespace, gwapiv1.GroupName, rules[i].RouteKind, rules[i].RouteName)
 		}
 		if cfg == nil {
 			continue
@@ -43,62 +84,62 @@ func (r *GatewayReconciler) applyAccessPolicies(ctx context.Context, rules []cfc
 		rules[i].OriginRequest.Access = cfg
 	}
 
-	return rules, nil
+	return rules
 }
 
 // patchAccessPolicyStatuses sets GEP-713 ancestor status on CloudflareAccessPolicy
-// resources that target this Gateway or one of its attached routes. Policies that
-// do not apply to this Gateway are left untouched. Returns the set of target keys
-// (kind/name) that an accepted policy directly attaches to, for PolicyAffected.
-func (r *GatewayReconciler) patchAccessPolicyStatuses(ctx context.Context, gw *gwapiv1.Gateway, valid map[string]bool) (map[string]bool, error) {
+// resources that target this Gateway or one of its attached routes, and skips
+// no-op status writes. Returns the set of target keys (namespace/kind/name)
+// affected by an accepted policy.
+func (r *GatewayReconciler) patchAccessPolicyStatuses(ctx context.Context, policies []cfv1alpha1.CloudflareAccessPolicy, gw *gwapiv1.Gateway, valid map[string]bool) (map[string]bool, error) {
 	logger := log.FromContext(ctx)
-	var policyList cfv1alpha1.CloudflareAccessPolicyList
-	if err := r.Client.List(ctx, &policyList, client.InNamespace(gw.Namespace)); err != nil {
-		return nil, fmt.Errorf("listing CloudflareAccessPolicy resources: %w", err)
-	}
 
-	all := make([]policyTarget, len(policyList.Items))
-	for i := range policyList.Items {
-		all[i] = policyTarget{obj: &policyList.Items[i], refs: policyList.Items[i].Spec.TargetRefs}
+	all := make([]policyTarget, len(policies))
+	for i := range policies {
+		all[i] = policyTarget{obj: &policies[i], refs: policies[i].Spec.TargetRefs}
 	}
 	ancestor := gatewayAncestorRef(gw)
 	affected := map[string]bool{}
-	for i := range policyList.Items {
+	var firstErr error
+	for i := range policies {
+		prev := policies[i].Status.DeepCopy()
 		accepted, reason, msg := evaluatePolicyAcceptance(all[i], all, valid)
 		if reason == "TargetNotFound" {
-			// Policy does not apply to this Gateway. Prune any ancestor entry we
-			// wrote on a previous reconcile (it was retargeted or its route detached).
-			if removeAncestor(&policyList.Items[i].Status, ancestor, r.ControllerName) {
-				if err := r.Client.Status().Update(ctx, &policyList.Items[i]); err != nil {
-					logger.Error(err, "Failed to prune stale CloudflareAccessPolicy ancestor status", "policy", policyList.Items[i].Name)
+			if removeAncestor(&policies[i].Status, ancestor, r.ControllerName) {
+				if err := r.Client.Status().Update(ctx, &policies[i]); err != nil {
+					logger.Error(err, "Failed to prune stale CloudflareAccessPolicy ancestor status", "policy", policies[i].Name)
+					if firstErr == nil {
+						firstErr = err
+					}
 				}
 			}
 			continue
 		}
-		upsertAncestorCondition(&policyList.Items[i].Status, ancestor, r.ControllerName,
-			acceptedCondition(policyList.Items[i].Generation, accepted, reason, msg))
-		if err := r.Client.Status().Update(ctx, &policyList.Items[i]); err != nil {
-			logger.Error(err, "Failed to patch CloudflareAccessPolicy status", "policy", policyList.Items[i].Name)
+		upsertAncestorCondition(&policies[i].Status, ancestor, r.ControllerName,
+			acceptedCondition(policies[i].Generation, accepted, reason, msg))
+		if !apiequality.Semantic.DeepEqual(prev, &policies[i].Status) {
+			if err := r.Client.Status().Update(ctx, &policies[i]); err != nil {
+				logger.Error(err, "Failed to update CloudflareAccessPolicy status", "policy", policies[i].Name)
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
 		}
 		if accepted {
-			addAffectedTargets(affected, all[i].refs, valid)
+			addAffectedTargets(affected, policies[i].Namespace, all[i].refs, valid)
 		}
 	}
-	return affected, nil
+	return affected, firstErr
 }
 
 // prunePolicyAncestorStatus removes this Gateway's ancestor entry from every
-// CloudflareAccessPolicy and CloudflareOriginPolicy in the Gateway's namespace.
-// Called on Gateway deletion so a removed Gateway does not leak stale GEP-713
-// ancestor status (the per-reconcile prune cannot run once the Gateway is gone).
-// Best-effort: errors are logged, not returned, so they never block finalizer
-// removal.
+// CloudflareAccessPolicy and CloudflareOriginPolicy across all namespaces.
 func (r *GatewayReconciler) prunePolicyAncestorStatus(ctx context.Context, gw *gwapiv1.Gateway) {
 	logger := log.FromContext(ctx)
 	ancestor := gatewayAncestorRef(gw)
 
 	var accessList cfv1alpha1.CloudflareAccessPolicyList
-	if err := r.Client.List(ctx, &accessList, client.InNamespace(gw.Namespace)); err != nil {
+	if err := r.Client.List(ctx, &accessList); err != nil {
 		logger.Error(err, "Cleanup: failed to list CloudflareAccessPolicy for status pruning")
 	} else {
 		for i := range accessList.Items {
@@ -110,15 +151,15 @@ func (r *GatewayReconciler) prunePolicyAncestorStatus(ctx context.Context, gw *g
 		}
 	}
 
-	originPolicies, err := r.listOriginPolicies(ctx, gw.Namespace)
-	if err != nil {
+	var originList cfv1alpha1.CloudflareOriginPolicyList
+	if err := r.Client.List(ctx, &originList); err != nil {
 		logger.Error(err, "Cleanup: failed to list CloudflareOriginPolicy for status pruning")
 		return
 	}
-	for i := range originPolicies {
-		if removeAncestor(&originPolicies[i].Status, ancestor, r.ControllerName) {
-			if err := r.Client.Status().Update(ctx, &originPolicies[i]); err != nil {
-				logger.Error(err, "Cleanup: failed to prune CloudflareOriginPolicy ancestor status", "policy", originPolicies[i].Name)
+	for i := range originList.Items {
+		if removeAncestor(&originList.Items[i].Status, ancestor, r.ControllerName) {
+			if err := r.Client.Status().Update(ctx, &originList.Items[i]); err != nil {
+				logger.Error(err, "Cleanup: failed to prune CloudflareOriginPolicy ancestor status", "policy", originList.Items[i].Name)
 			}
 		}
 	}
@@ -134,16 +175,19 @@ func targetsResource(refs []gwapiv1.LocalPolicyTargetReference, group, kind, nam
 	return false
 }
 
-// findAccessConfigForTarget searches policies for one targeting the given resource.
-// Uses the None merge strategy (GEP-713 Direct policy): the oldest policy wins
-// (by creationTimestamp, then namespaced name). This must match the conflict
-// resolution in evaluatePolicyAcceptance/policyOlderThan so the config actually
-// pushed to Cloudflare is the same policy reported Accepted in status — client
-// List order is not creationTimestamp-ordered and cannot be relied on here.
-func findAccessConfigForTarget(policies []cfv1alpha1.CloudflareAccessPolicy, group, kind, name string) *cfclient.AccessConfig {
+// findAccessConfigForTarget returns the winning CloudflareAccessPolicy config
+// in targetNS targeting the given group/kind/name (oldest wins per GEP-713).
+func findAccessConfigForTarget(policies []cfv1alpha1.CloudflareAccessPolicy, targetNS, group, kind, name string) *cfclient.AccessConfig {
+	if targetNS == "" {
+		targetNS = "default"
+	}
 	var winner *cfv1alpha1.CloudflareAccessPolicy
 	for i := range policies {
-		if !targetsResource(policies[i].Spec.TargetRefs, group, kind, name) {
+		pNS := policies[i].Namespace
+		if pNS == "" {
+			pNS = "default"
+		}
+		if pNS != targetNS || !targetsResource(policies[i].Spec.TargetRefs, group, kind, name) {
 			continue
 		}
 		if winner == nil || policyOlderThan(&policies[i], winner) {

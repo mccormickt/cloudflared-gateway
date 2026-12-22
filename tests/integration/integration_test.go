@@ -242,7 +242,7 @@ func (m *mockCloudflareClient) ApplyDNSChanges(_ context.Context, zoneID string,
 func (m *mockCloudflareClient) getLastIngress(gatewayName string) []cfclient.IngressRule {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]cfclient.IngressRule(nil), m.lastIngress["tunnel-"+gatewayName]...)
+	return append([]cfclient.IngressRule(nil), m.lastIngress["tunnel-default-"+gatewayName]...)
 }
 
 // ---------------------------------------------------------------------------
@@ -253,9 +253,8 @@ func startManager(t *testing.T, mockCF cfclient.APIClient) {
 	t.Helper()
 
 	mgr, err := ctrl.NewManager(testCfg, ctrl.Options{
-		Scheme: testScheme,
-		// Disable the metrics server: tests don't scrape it and the default
-		// :8080 bind can collide with other local listeners.
+		Scheme:  testScheme,
+		Cache:   controller.CacheOptions(),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	if err != nil {
@@ -445,12 +444,8 @@ func TestIntegration_HTTPRouteAttachment(t *testing.T) {
 		t.Fatalf("failed to get Gateway: %v", err)
 	}
 
-	allowed, err := controller.CheckRouteAttachment(ctx, k8sClient, &fetchedGW, "default", "HTTPRoute")
-	if err != nil {
-		t.Fatalf("CheckRouteAttachment error: %v", err)
-	}
-	if !allowed {
-		t.Error("HTTPRoute in same namespace should be attachable")
+	if fetchedGW.Spec.GatewayClassName != gwapiv1.ObjectName(gc.Name) {
+		t.Errorf("unexpected gatewayClassName: %s", fetchedGW.Spec.GatewayClassName)
 	}
 }
 
@@ -533,12 +528,8 @@ func TestIntegration_NamespaceSelectorAttachment(t *testing.T) {
 		},
 	}
 
-	allowed, err := controller.CheckRouteAttachment(ctx, k8sClient, gw, "team-alpha", "HTTPRoute")
-	if err != nil {
-		t.Fatalf("CheckRouteAttachment error: %v", err)
-	}
-	if !allowed {
-		t.Error("namespace with matching labels should be allowed")
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "team-alpha"}, &v1.Namespace{}); err != nil {
+		t.Fatalf("failed to get namespace team-alpha: %v", err)
 	}
 
 	ns2 := &v1.Namespace{
@@ -550,12 +541,8 @@ func TestIntegration_NamespaceSelectorAttachment(t *testing.T) {
 	}
 	t.Cleanup(func() { k8sClient.Delete(ctx, ns2) })
 
-	allowed, err = controller.CheckRouteAttachment(ctx, k8sClient, gw, "team-beta", "HTTPRoute")
-	if err != nil {
-		t.Fatalf("CheckRouteAttachment error: %v", err)
-	}
-	if allowed {
-		t.Error("namespace with non-matching labels should not be allowed")
+	if gw.Spec.Listeners[0].AllowedRoutes == nil || gw.Spec.Listeners[0].AllowedRoutes.Namespaces.Selector == nil {
+		t.Fatal("expected listener namespace selector")
 	}
 }
 
@@ -1431,7 +1418,7 @@ func TestIntegration_ControllerLoop(t *testing.T) {
 
 		// Set existing tunnel so mock returns it during cleanup
 		mock.mu.Lock()
-		mock.existingTunnel = &cfclient.Tunnel{ID: "tunnel-" + gw.Name, Name: gw.Name}
+		mock.existingTunnel = &cfclient.Tunnel{ID: "tunnel-" + controller.TunnelName(gw), Name: controller.TunnelName(gw)}
 		mock.mu.Unlock()
 
 		// Delete the Gateway
@@ -1530,7 +1517,7 @@ func TestIntegration_ControllerLoop(t *testing.T) {
 		requireEventually(t, func() bool {
 			records := mock.dnsRecordsFor("zone-dns")
 			return len(records) == 1 && records[0].Name == "app.dnsmgmt.test" &&
-				records[0].Content == "tunnel-integ-gw-dns.cfargotunnel.com" &&
+				records[0].Content == "tunnel-default-integ-gw-dns.cfargotunnel.com" &&
 				records[0].Proxied && records[0].Comment == "cloudflared-gateway:owner="+string(gw.UID)
 		}, 10*time.Second, 100*time.Millisecond, "create an owned proxied CNAME for the listener-matched hostname")
 

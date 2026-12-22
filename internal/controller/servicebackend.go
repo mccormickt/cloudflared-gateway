@@ -5,6 +5,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -100,22 +101,35 @@ func (r *GatewayReconciler) serviceToGateways(ctx context.Context, svc client.Ob
 	seen := map[reconcile.Request]bool{}
 	var requests []reconcile.Request
 	add := func(route client.Object, kind string, refs []gwapiv1.BackendObjectReference) {
-		for _, target := range targetsFromObjRefs(route.GetNamespace(), kind, refs) {
-			if !target.isService() || target.ns != svc.GetNamespace() || target.name != svc.GetName() {
-				continue
-			}
-			for _, request := range routeToGateways(ctx, route) {
-				if !seen[request] {
-					seen[request] = true
-					requests = append(requests, request)
+		if !r.indexed {
+			matched := false
+			for _, target := range targetsFromObjRefs(route.GetNamespace(), kind, refs) {
+				if target.isService() && target.ns == svc.GetNamespace() && target.name == svc.GetName() {
+					matched = true
+					break
 				}
 			}
-			break
+			if !matched {
+				return
+			}
+		}
+		for _, request := range routeToGateways(ctx, route) {
+			if !seen[request] {
+				seen[request] = true
+				requests = append(requests, request)
+			}
 		}
 	}
 
+	var listOpts []client.ListOption
+	if r.indexed {
+		listOpts = append(listOpts, &client.ListOptions{
+			FieldSelector: fields.OneTermEqualSelector(routeBackendServiceIndex, svc.GetNamespace()+"/"+svc.GetName()),
+		})
+	}
+
 	var httpRoutes gwapiv1.HTTPRouteList
-	if err := r.Client.List(ctx, &httpRoutes); err != nil {
+	if err := r.Client.List(ctx, &httpRoutes, listOpts...); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to list HTTPRoutes for Service watch mapping")
 	} else {
 		for i := range httpRoutes.Items {
@@ -124,7 +138,7 @@ func (r *GatewayReconciler) serviceToGateways(ctx context.Context, svc client.Ob
 		}
 	}
 	var grpcRoutes gwapiv1.GRPCRouteList
-	if err := r.Client.List(ctx, &grpcRoutes); err != nil {
+	if err := r.Client.List(ctx, &grpcRoutes, listOpts...); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to list GRPCRoutes for Service watch mapping")
 	} else {
 		for i := range grpcRoutes.Items {
@@ -133,7 +147,7 @@ func (r *GatewayReconciler) serviceToGateways(ctx context.Context, svc client.Ob
 		}
 	}
 	var tlsRoutes gwapiv1.TLSRouteList
-	if err := r.Client.List(ctx, &tlsRoutes); err != nil {
+	if err := r.Client.List(ctx, &tlsRoutes, listOpts...); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to list TLSRoutes for Service watch mapping")
 	} else {
 		for i := range tlsRoutes.Items {
@@ -142,7 +156,7 @@ func (r *GatewayReconciler) serviceToGateways(ctx context.Context, svc client.Ob
 		}
 	}
 	var tcpRoutes gwapiv1.TCPRouteList
-	if err := r.Client.List(ctx, &tcpRoutes); err != nil {
+	if err := r.Client.List(ctx, &tcpRoutes, listOpts...); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to list TCPRoutes for Service watch mapping")
 	} else {
 		for i := range tcpRoutes.Items {

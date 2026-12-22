@@ -2,39 +2,24 @@ package controller
 
 import (
 	"context"
-	"slices"
+	"fmt"
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-// CheckRouteAttachment checks whether a route in the given namespace with the
-// given kind is allowed to attach to the Gateway based on its listener configuration.
-func CheckRouteAttachment(ctx context.Context, c client.Client, gw *gwapiv1.Gateway, routeNS, routeKind string) (bool, error) {
-	for _, listener := range gw.Spec.Listeners {
-		if !isKindAllowed(listener, routeKind) {
-			continue
-		}
-
-		allowed, err := isNamespaceAllowed(ctx, c, listener, gw.Namespace, routeNS)
-		if err != nil {
-			return false, err
-		}
-		if allowed {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// routeAttachmentHostnames returns the effective hostnames for a route after
-// applying parentRef listener selection, allowed route kinds and namespaces,
-// and listener hostname intersection. The boolean reports whether the route
-// attaches to at least one selected listener.
+// routeAttachmentHostnames evaluates parentRef listener selection, allowed
+// route kinds and namespaces, and listener hostname intersection for a route.
+// It returns:
+//   - effective hostnames (nil when at least one matched listener allows all hostnames),
+//   - the names of listeners that accepted the route,
+//   - a non-empty Gateway API rejection reason when the route references this
+//     Gateway but attaches to zero listeners.
 func routeAttachmentHostnames(
 	ctx context.Context,
 	c client.Client,
@@ -42,29 +27,40 @@ func routeAttachmentHostnames(
 	parentRefs []gwapiv1.ParentReference,
 	routeNS, routeKind string,
 	hostnames []gwapiv1.Hostname,
-) ([]gwapiv1.Hostname, bool, error) {
+) ([]gwapiv1.Hostname, []gwapiv1.SectionName, gwapiv1.RouteConditionReason, error) {
 	seen := map[gwapiv1.Hostname]bool{}
 	var effective []gwapiv1.Hostname
+	var matchedListeners []gwapiv1.SectionName
+	matchAll := false
+	matchedSectionOrPort := false
+	matchedAllowed := false
 
 	for _, listener := range gw.Spec.Listeners {
-		if !parentRefsSelectListener(parentRefs, gw, listener, routeNS) || !isKindAllowed(listener, routeKind) {
+		if !parentRefsSelectListener(parentRefs, gw, listener, routeNS) {
 			continue
 		}
+		matchedSectionOrPort = true
 
+		if !isKindAllowed(listener, routeKind) {
+			continue
+		}
 		allowed, err := isNamespaceAllowed(ctx, c, listener, gw.Namespace, routeNS)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, "", err
 		}
 		if !allowed {
 			continue
 		}
+		matchedAllowed = true
 
 		intersection, ok := intersectHostnames(hostnames, listener.Hostname)
 		if !ok {
 			continue
 		}
+		matchedListeners = append(matchedListeners, listener.Name)
 		if len(intersection) == 0 {
-			return nil, true, nil
+			matchAll = true
+			continue
 		}
 		for _, hostname := range intersection {
 			if !seen[hostname] {
@@ -74,7 +70,28 @@ func routeAttachmentHostnames(
 		}
 	}
 
-	return effective, len(effective) > 0, nil
+	if len(matchedListeners) > 0 {
+		if matchAll {
+			return nil, matchedListeners, "", nil
+		}
+		return effective, matchedListeners, "", nil
+	}
+	if !matchedSectionOrPort {
+		return nil, nil, gwapiv1.RouteReasonNoMatchingParent, nil
+	}
+	if !matchedAllowed {
+		return nil, nil, gwapiv1.RouteReasonNotAllowedByListeners, nil
+	}
+	return nil, nil, gwapiv1.RouteReasonNoMatchingListenerHostname, nil
+}
+
+func routeReferencesGateway(parentRefs []gwapiv1.ParentReference, gw *gwapiv1.Gateway, routeNS string) bool {
+	for _, ref := range parentRefs {
+		if parentRefReferencesGateway(ref, gw, routeNS) {
+			return true
+		}
+	}
+	return false
 }
 
 func parentRefsSelectListener(parentRefs []gwapiv1.ParentReference, gw *gwapiv1.Gateway, listener gwapiv1.Listener, routeNS string) bool {
@@ -217,56 +234,20 @@ func isNamespaceAllowed(ctx context.Context, c client.Client, listener gwapiv1.L
 	}
 }
 
-// matchNamespaceSelector fetches the Namespace and evaluates the label selector.
+// matchNamespaceSelector fetches the Namespace and evaluates the label selector
+// using apimachinery's LabelSelectorAsSelector.
 func matchNamespaceSelector(ctx context.Context, c client.Client, namespace string, selector *metav1.LabelSelector) (bool, error) {
 	if selector == nil {
-		return true, nil // No selector means match all
+		return true, nil
+	}
+	sel, err := metav1.LabelSelectorAsSelector(selector)
+	if err != nil {
+		return false, fmt.Errorf("invalid namespace label selector: %w", err)
 	}
 
 	var ns v1.Namespace
 	if err := c.Get(ctx, types.NamespacedName{Name: namespace}, &ns); err != nil {
 		return false, err
 	}
-
-	nsLabels := ns.Labels
-	if nsLabels == nil {
-		nsLabels = map[string]string{}
-	}
-
-	// Check matchLabels — all must match
-	for key, value := range selector.MatchLabels {
-		if nsLabels[key] != value {
-			return false, nil
-		}
-	}
-
-	// Check matchExpressions — all must match
-	for _, expr := range selector.MatchExpressions {
-		labelValue, hasLabel := nsLabels[expr.Key]
-
-		switch expr.Operator {
-		case metav1.LabelSelectorOpIn:
-			if !hasLabel || !containsString(expr.Values, labelValue) {
-				return false, nil
-			}
-		case metav1.LabelSelectorOpNotIn:
-			if hasLabel && containsString(expr.Values, labelValue) {
-				return false, nil
-			}
-		case metav1.LabelSelectorOpExists:
-			if !hasLabel {
-				return false, nil
-			}
-		case metav1.LabelSelectorOpDoesNotExist:
-			if hasLabel {
-				return false, nil
-			}
-		}
-	}
-
-	return true, nil
-}
-
-func containsString(slice []string, s string) bool {
-	return slices.Contains(slice, s)
+	return sel.Matches(labels.Set(ns.Labels)), nil
 }

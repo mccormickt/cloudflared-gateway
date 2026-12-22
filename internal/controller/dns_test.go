@@ -132,7 +132,7 @@ func TestReconcileDNS_Disabled(t *testing.T) {
 	mock := newMockClient().withZones(cfclient.Zone{ID: "z1", Name: "example.com"})
 
 	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: false}
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}); err != nil {
+	if _, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if calls := mock.getCalls(); len(calls) != 0 {
@@ -146,7 +146,7 @@ func TestReconcileDNS_GatewayOptOut(t *testing.T) {
 	mock := newMockClient().withZones(cfclient.Zone{ID: "z1", Name: "example.com"})
 
 	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: true}
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}); err != nil {
+	if _, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if calls := mock.getCalls(); len(calls) != 0 {
@@ -159,7 +159,8 @@ func TestReconcileDNS_CreateThenPrune(t *testing.T) {
 	mock := newMockClient().withZones(cfclient.Zone{ID: "z1", Name: "example.com"})
 	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: true}
 
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com", "b.example.com"}); err != nil {
+	zones, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com", "b.example.com"}, nil)
+	if err != nil {
 		t.Fatalf("first pass error: %v", err)
 	}
 	recs := mock.dnsRecordsFor("z1")
@@ -173,7 +174,8 @@ func TestReconcileDNS_CreateThenPrune(t *testing.T) {
 	}
 
 	// Drop b.example.com → it should be pruned.
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}); err != nil {
+	zones, err = r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}, zones)
+	if err != nil {
 		t.Fatalf("second pass error: %v", err)
 	}
 	recs = mock.dnsRecordsFor("z1")
@@ -182,7 +184,7 @@ func TestReconcileDNS_CreateThenPrune(t *testing.T) {
 	}
 
 	// Drop the last hostname; its record must also be pruned.
-	if err := r.reconcileDNS(context.Background(), gw, "tid", nil); err != nil {
+	if _, err := r.reconcileDNS(context.Background(), gw, "tid", nil, zones); err != nil {
 		t.Fatalf("reconcileDNS() final prune error = %v", err)
 	}
 	if recs = mock.dnsRecordsFor("z1"); len(recs) != 0 {
@@ -198,10 +200,11 @@ func TestReconcileDNS_PrunesRecordsFromOldZone(t *testing.T) {
 	)
 	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: true}
 
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"old.example.com"}); err != nil {
+	zones, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"old.example.com"}, nil)
+	if err != nil {
 		t.Fatalf("reconcileDNS() initial error = %v", err)
 	}
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"new.other.net"}); err != nil {
+	if _, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"new.other.net"}, zones); err != nil {
 		t.Fatalf("reconcileDNS() move error = %v", err)
 	}
 	if got := mock.dnsRecordsFor("z-example"); len(got) != 0 {
@@ -219,7 +222,7 @@ func TestReconcileDNS_SkipsWildcard(t *testing.T) {
 	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: true}
 
 	// A wildcard alongside a concrete hostname: only the concrete one is created.
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"*.example.com", "app.example.com"}); err != nil {
+	if _, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"*.example.com", "app.example.com"}, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	recs := mock.dnsRecordsFor("z1")
@@ -233,14 +236,15 @@ func TestReconcileDNS_IdempotentNoChurn(t *testing.T) {
 	mock := newMockClient().withZones(cfclient.Zone{ID: "z1", Name: "example.com"})
 	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: true}
 
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}); err != nil {
+	zones, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}, nil)
+	if err != nil {
 		t.Fatalf("first pass error: %v", err)
 	}
 	// A converged second pass must not mutate anything.
 	mock.mu.Lock()
 	mock.calls = nil
 	mock.mu.Unlock()
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}); err != nil {
+	if _, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}, zones); err != nil {
 		t.Fatalf("second pass error: %v", err)
 	}
 	for _, c := range mock.getCalls() {
@@ -256,7 +260,7 @@ func TestReconcileDNS_ReportsUnownedRecordConflict(t *testing.T) {
 	mock.seedDNSRecord("z1", cfclient.DNSRecord{Name: "a.example.com", Type: "CNAME", Content: "other.example.net", Comment: "someone-else"})
 
 	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: true}
-	if err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}); err == nil {
+	if _, err := r.reconcileDNS(context.Background(), gw, "tid", []string{"a.example.com"}, nil); err == nil {
 		t.Fatal("reconcileDNS() error = nil, want ownership conflict")
 	}
 
@@ -266,6 +270,21 @@ func TestReconcileDNS_ReportsUnownedRecordConflict(t *testing.T) {
 	}
 	if recs[0].Content != "other.example.net" || recs[0].Comment != "someone-else" {
 		t.Errorf("unowned record was modified: %+v", recs[0])
+	}
+}
+
+func TestReconcileDNS_InitialListErrorReturnsNilZones(t *testing.T) {
+	gw := makeGateway("gw", "default")
+	mock := newMockClient().withZones(cfclient.Zone{ID: "z1", Name: "example.com"})
+	mock.listRecordsErr = fmt.Errorf("temporary DNS API error")
+
+	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: true}
+	zones, err := r.reconcileDNS(context.Background(), gw, "tid", nil, nil)
+	if err == nil {
+		t.Fatal("expected list error")
+	}
+	if zones != nil {
+		t.Fatalf("expected nil zones on initial list failure so retries still scan all zones, got %v", zones)
 	}
 }
 

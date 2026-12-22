@@ -50,10 +50,11 @@ func TestApplyAccessPolicies_GatewayTarget(t *testing.T) {
 	httpRoutes := []gwapiv1.HTTPRoute{*route}
 	rules := cfclient.BuildIngressRules(httpRoutes, cfclient.NilResolver)
 
-	rules, err := r.applyAccessPolicies(context.Background(), rules, gw)
+	policies, err := r.listAccessPolicies(context.Background(), gw, []string{gw.Namespace})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	rules = applyAccessPolicies(policies, rules, gw)
 
 	if len(rules) != 1 {
 		t.Fatalf("expected 1 rule, got %d", len(rules))
@@ -92,10 +93,11 @@ func TestApplyAccessPolicies_RouteTarget(t *testing.T) {
 	httpRoutes := []gwapiv1.HTTPRoute{*route}
 	rules := cfclient.BuildIngressRules(httpRoutes, cfclient.NilResolver)
 
-	rules, err := r.applyAccessPolicies(context.Background(), rules, gw)
+	policies, err := r.listAccessPolicies(context.Background(), gw, []string{gw.Namespace})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	rules = applyAccessPolicies(policies, rules, gw)
 
 	if rules[0].OriginRequest == nil || rules[0].OriginRequest.Access == nil {
 		t.Fatal("expected access config on route-targeted policy")
@@ -120,10 +122,11 @@ func TestApplyAccessPolicies_NoPolicy(t *testing.T) {
 	httpRoutes := []gwapiv1.HTTPRoute{*route}
 	rules := cfclient.BuildIngressRules(httpRoutes, cfclient.NilResolver)
 
-	rules, err := r.applyAccessPolicies(context.Background(), rules, gw)
+	policies, err := r.listAccessPolicies(context.Background(), gw, []string{gw.Namespace})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	rules = applyAccessPolicies(policies, rules, gw)
 
 	if rules[0].OriginRequest != nil && rules[0].OriginRequest.Access != nil {
 		t.Error("expected no access config when no policy exists")
@@ -151,10 +154,11 @@ func TestApplyAccessPolicies_PolicyTargetsDifferentGateway(t *testing.T) {
 	httpRoutes := []gwapiv1.HTTPRoute{*route}
 	rules := cfclient.BuildIngressRules(httpRoutes, cfclient.NilResolver)
 
-	rules, err := r.applyAccessPolicies(context.Background(), rules, gw)
+	policies, err := r.listAccessPolicies(context.Background(), gw, []string{gw.Namespace})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	rules = applyAccessPolicies(policies, rules, gw)
 
 	if rules[0].OriginRequest != nil && rules[0].OriginRequest.Access != nil {
 		t.Error("policy targeting different gateway should not apply")
@@ -190,10 +194,11 @@ func TestApplyAccessPolicies_PreservesExistingOriginRequest(t *testing.T) {
 	httpRoutes := []gwapiv1.HTTPRoute{*route}
 	rules := cfclient.BuildIngressRules(httpRoutes, cfclient.NilResolver)
 
-	rules, err := r.applyAccessPolicies(context.Background(), rules, gw)
+	policies, err := r.listAccessPolicies(context.Background(), gw, []string{gw.Namespace})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	rules = applyAccessPolicies(policies, rules, gw)
 
 	if rules[0].OriginRequest == nil {
 		t.Fatal("expected originRequest")
@@ -240,11 +245,15 @@ func TestPatchAccessPolicyStatuses_WritesAcceptedAncestor(t *testing.T) {
 	}
 
 	valid := validPolicyTargets(gw, nil, nil, nil, nil)
-	affected, err := r.patchAccessPolicyStatuses(context.Background(), gw, valid)
+	policies, err := r.listAccessPolicies(context.Background(), gw, []string{gw.Namespace})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !affected[targetKey("Gateway", "test-gw")] {
+	affected, err := r.patchAccessPolicyStatuses(context.Background(), policies, gw, valid)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !affected[targetKey("default", "Gateway", "test-gw")] {
 		t.Error("expected Gateway to be reported as policy-affected")
 	}
 
@@ -293,7 +302,11 @@ func TestPatchAccessPolicyStatuses_PrunesStaleAncestor(t *testing.T) {
 	}
 
 	valid := validPolicyTargets(gw, nil, nil, nil, nil) // only Gateway/test-gw is valid
-	if _, err := r.patchAccessPolicyStatuses(context.Background(), gw, valid); err != nil {
+	policies, err := r.listAccessPolicies(context.Background(), gw, []string{gw.Namespace})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := r.patchAccessPolicyStatuses(context.Background(), policies, gw, valid); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 

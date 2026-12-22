@@ -34,7 +34,7 @@ func TestEvaluatePolicyAcceptance_OldestWinsConflict(t *testing.T) {
 		{obj: &older, refs: older.Spec.TargetRefs},
 		{obj: &newer, refs: newer.Spec.TargetRefs},
 	}
-	valid := map[string]bool{targetKey("HTTPRoute", "route"): true}
+	valid := map[string]bool{targetKey("default", "HTTPRoute", "route"): true}
 
 	if accepted, reason, _ := evaluatePolicyAcceptance(all[0], all, valid); !accepted || reason != "Accepted" {
 		t.Errorf("older policy should be Accepted, got accepted=%v reason=%s", accepted, reason)
@@ -82,7 +82,7 @@ func TestSetGatewayPolicyAffected_PerKindConditions(t *testing.T) {
 func TestEvaluatePolicyAcceptance_TargetNotFound(t *testing.T) {
 	p := originPolicyTargeting("p", time.Unix(1000, 0), "HTTPRoute", "absent")
 	all := []policyTarget{{obj: &p, refs: p.Spec.TargetRefs}}
-	valid := map[string]bool{targetKey("Gateway", "gw"): true}
+	valid := map[string]bool{targetKey("default", "Gateway", "gw"): true}
 
 	accepted, reason, _ := evaluatePolicyAcceptance(all[0], all, valid)
 	if accepted || reason != "TargetNotFound" {

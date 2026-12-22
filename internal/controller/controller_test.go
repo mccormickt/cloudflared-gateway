@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -322,7 +323,7 @@ func TestReconcile_CreatesNewTunnel(t *testing.T) {
 
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithObjects(gw, gc).
-		WithStatusSubresource(gw, gc).
+		WithStatusSubresource(gw, gc, &cfv1alpha1.CloudflareAccessPolicy{}).
 		Build()
 	mock := newMockClient()
 
@@ -387,9 +388,9 @@ func TestReconcile_ExistingTunnelUpdatesConfig(t *testing.T) {
 
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithObjects(gw, gc).
-		WithStatusSubresource(gw, gc).
+		WithStatusSubresource(gw, gc, &cfv1alpha1.CloudflareAccessPolicy{}).
 		Build()
-	mock := newMockClient().withExistingTunnel("existing-id", "test-gw")
+	mock := newMockClient().withExistingTunnel("existing-id", "default-test-gw")
 
 	r := &GatewayReconciler{
 		Client:           c,
@@ -493,7 +494,7 @@ func TestCleanup_BestEffort(t *testing.T) {
 	gw := makeGateway("test-gw", "default")
 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw).Build()
-	mock := newMockClient().withExistingTunnel("tunnel-id", "test-gw")
+	mock := newMockClient().withExistingTunnel("tunnel-id", "default-test-gw")
 
 	r := &GatewayReconciler{
 		Client:           c,
@@ -531,9 +532,11 @@ func TestRouteAttachment_SameNamespace(t *testing.T) {
 
 	from := gwapiv1.NamespacesFromSame
 	gw := &gwapiv1.Gateway{
+		Name:      "test-gw",
 		Namespace: "default",
 		Spec: gwapiv1.GatewaySpec{
 			Listeners: []gwapiv1.Listener{{
+				Name:     "http",
 				Protocol: gwapiv1.HTTPProtocolType,
 				AllowedRoutes: &gwapiv1.AllowedRoutes{
 					Namespaces: &gwapiv1.RouteNamespaces{From: &from},
@@ -541,21 +544,22 @@ func TestRouteAttachment_SameNamespace(t *testing.T) {
 			}},
 		},
 	}
+	parentRefs := []gwapiv1.ParentReference{{Name: "test-gw", Namespace: new(gwapiv1.Namespace("default"))}}
 
-	allowed, err := CheckRouteAttachment(ctx, c, gw, "default", "HTTPRoute")
+	_, listeners, reason, err := routeAttachmentHostnames(ctx, c, gw, parentRefs, "default", "HTTPRoute", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !allowed {
-		t.Error("same-namespace HTTPRoute should be allowed")
+	if len(listeners) == 0 || reason != "" {
+		t.Errorf("same-namespace HTTPRoute should be allowed, got listeners=%v reason=%s", listeners, reason)
 	}
 
-	allowed, err = CheckRouteAttachment(ctx, c, gw, "other", "HTTPRoute")
+	_, listeners, reason, err = routeAttachmentHostnames(ctx, c, gw, parentRefs, "other", "HTTPRoute", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if allowed {
-		t.Error("different-namespace HTTPRoute should not be allowed")
+	if len(listeners) != 0 || reason != gwapiv1.RouteReasonNotAllowedByListeners {
+		t.Errorf("different-namespace HTTPRoute should be rejected with NotAllowedByListeners, got listeners=%v reason=%s", listeners, reason)
 	}
 }
 
@@ -566,9 +570,11 @@ func TestRouteAttachment_ProtocolMismatch(t *testing.T) {
 
 	from := gwapiv1.NamespacesFromAll
 	gw := &gwapiv1.Gateway{
+		Name:      "test-gw",
 		Namespace: "default",
 		Spec: gwapiv1.GatewaySpec{
 			Listeners: []gwapiv1.Listener{{
+				Name:     "tls",
 				Protocol: gwapiv1.TLSProtocolType,
 				AllowedRoutes: &gwapiv1.AllowedRoutes{
 					Namespaces: &gwapiv1.RouteNamespaces{From: &from},
@@ -576,49 +582,32 @@ func TestRouteAttachment_ProtocolMismatch(t *testing.T) {
 			}},
 		},
 	}
+	parentRefs := []gwapiv1.ParentReference{{Name: "test-gw", Namespace: new(gwapiv1.Namespace("default"))}}
 
-	allowed, _ := CheckRouteAttachment(ctx, c, gw, "default", "HTTPRoute")
-	if allowed {
-		t.Error("HTTPRoute should not attach to TLS listener")
+	_, listeners, reason, _ := routeAttachmentHostnames(ctx, c, gw, parentRefs, "default", "HTTPRoute", nil)
+	if len(listeners) != 0 || reason != gwapiv1.RouteReasonNotAllowedByListeners {
+		t.Errorf("HTTPRoute should not attach to TLS listener, got listeners=%v reason=%s", listeners, reason)
 	}
-	allowed, _ = CheckRouteAttachment(ctx, c, gw, "default", "TLSRoute")
-	if !allowed {
-		t.Error("TLSRoute should attach to TLS listener")
+	_, listeners, reason, _ = routeAttachmentHostnames(ctx, c, gw, parentRefs, "default", "TLSRoute", nil)
+	if len(listeners) == 0 || reason != "" {
+		t.Errorf("TLSRoute should attach to TLS listener, got listeners=%v reason=%s", listeners, reason)
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Tests: Error types and policy
+// Tests: Error policy
 // ---------------------------------------------------------------------------
-
-func TestIsPermanent(t *testing.T) {
-	if !IsPermanent(ConfigError("bad spec")) {
-		t.Error("ConfigError should be permanent")
-	}
-	if IsPermanent(KubeError(fmt.Errorf("timeout"))) {
-		t.Error("KubeError should not be permanent")
-	}
-	if IsPermanent(CloudflareError(fmt.Errorf("rate limit"))) {
-		t.Error("CloudflareError should not be permanent")
-	}
-	if IsPermanent(FinalizerError(fmt.Errorf("conflict"))) {
-		t.Error("FinalizerError should not be permanent")
-	}
-	if IsPermanent(fmt.Errorf("plain error")) {
-		t.Error("plain error should not be permanent")
-	}
-}
 
 func TestReconcile_PermanentErrorNoRequeue(t *testing.T) {
 	scheme := testScheme()
-	// Gateway with empty UID triggers ConfigError
+	// Gateway with empty UID triggers a terminal error
 	gw := makeGateway("test-gw", "default")
 	gw.UID = "" // clear UID
 	gc := makeGatewayClass()
 
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithObjects(gw, gc).
-		WithStatusSubresource(gw, gc).
+		WithStatusSubresource(gw, gc, &cfv1alpha1.CloudflareAccessPolicy{}).
 		Build()
 	mock := newMockClient()
 
@@ -628,13 +617,12 @@ func TestReconcile_PermanentErrorNoRequeue(t *testing.T) {
 		ControllerName:   gwapiv1.GatewayController(ControllerName),
 	}
 
-	// Reconcile should return nil error (permanent error is swallowed)
 	result, err := r.Reconcile(context.Background(), reconcile.Request{
 		Name: "test-gw", Namespace: "default",
 	})
 
-	if err != nil {
-		t.Errorf("permanent error should not be returned, got: %v", err)
+	if !errors.Is(err, reconcile.TerminalError(nil)) {
+		t.Errorf("expected TerminalError, got: %v", err)
 	}
 	if result.RequeueAfter > 0 {
 		t.Error("should not requeue for permanent error")
@@ -648,7 +636,7 @@ func TestReconcile_RetriableErrorRequeues(t *testing.T) {
 
 	c := fake.NewClientBuilder().WithScheme(scheme).
 		WithObjects(gw, gc).
-		WithStatusSubresource(gw, gc).
+		WithStatusSubresource(gw, gc, &cfv1alpha1.CloudflareAccessPolicy{}).
 		Build()
 	mock := newMockClient()
 	mock.createErr = fmt.Errorf("API rate limit exceeded")
@@ -683,9 +671,11 @@ func TestNamespaceSelector_MatchLabels(t *testing.T) {
 
 	from := gwapiv1.NamespacesFromSelector
 	gw := &gwapiv1.Gateway{
+		Name:      "test-gw",
 		Namespace: "default",
 		Spec: gwapiv1.GatewaySpec{
 			Listeners: []gwapiv1.Listener{{
+				Name:     "http",
 				Protocol: gwapiv1.HTTPProtocolType,
 				AllowedRoutes: &gwapiv1.AllowedRoutes{
 					Namespaces: &gwapiv1.RouteNamespaces{
@@ -698,12 +688,13 @@ func TestNamespaceSelector_MatchLabels(t *testing.T) {
 			}},
 		},
 	}
+	parentRefs := []gwapiv1.ParentReference{{Name: "test-gw", Namespace: new(gwapiv1.Namespace("default"))}}
 
-	allowed, err := CheckRouteAttachment(ctx, c, gw, "team-a", "HTTPRoute")
+	_, listeners, _, err := routeAttachmentHostnames(ctx, c, gw, parentRefs, "team-a", "HTTPRoute", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !allowed {
+	if len(listeners) == 0 {
 		t.Error("namespace with matching labels should be allowed")
 	}
 
@@ -714,11 +705,11 @@ func TestNamespaceSelector_MatchLabels(t *testing.T) {
 	}
 	c = fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, nsB).Build()
 
-	allowed, err = CheckRouteAttachment(ctx, c, gw, "team-b", "HTTPRoute")
+	_, listeners, _, err = routeAttachmentHostnames(ctx, c, gw, parentRefs, "team-b", "HTTPRoute", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if allowed {
+	if len(listeners) != 0 {
 		t.Error("namespace with non-matching labels should not be allowed")
 	}
 }
@@ -734,9 +725,11 @@ func TestNamespaceSelector_MatchExpressions(t *testing.T) {
 
 	from := gwapiv1.NamespacesFromSelector
 	gw := &gwapiv1.Gateway{
+		Name:      "test-gw",
 		Namespace: "default",
 		Spec: gwapiv1.GatewaySpec{
 			Listeners: []gwapiv1.Listener{{
+				Name:     "http",
 				Protocol: gwapiv1.HTTPProtocolType,
 				AllowedRoutes: &gwapiv1.AllowedRoutes{
 					Namespaces: &gwapiv1.RouteNamespaces{
@@ -753,12 +746,13 @@ func TestNamespaceSelector_MatchExpressions(t *testing.T) {
 			}},
 		},
 	}
+	parentRefs := []gwapiv1.ParentReference{{Name: "test-gw", Namespace: new(gwapiv1.Namespace("default"))}}
 
-	allowed, err := CheckRouteAttachment(ctx, c, gw, "staging", "HTTPRoute")
+	_, listeners, _, err := routeAttachmentHostnames(ctx, c, gw, parentRefs, "staging", "HTTPRoute", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !allowed {
+	if len(listeners) == 0 {
 		t.Error("namespace matching In expression should be allowed")
 	}
 
@@ -770,11 +764,11 @@ func TestNamespaceSelector_MatchExpressions(t *testing.T) {
 		}},
 	}
 
-	allowed, err = CheckRouteAttachment(ctx, c, gw, "staging", "HTTPRoute")
+	_, listeners, _, err = routeAttachmentHostnames(ctx, c, gw, parentRefs, "staging", "HTTPRoute", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !allowed {
+	if len(listeners) == 0 {
 		t.Error("namespace without 'restricted' label should match DoesNotExist")
 	}
 }
@@ -960,8 +954,11 @@ func TestBuildDeployment_NoInfrastructure(t *testing.T) {
 	if deploy.Labels["app"] != "cloudflared-test-gw" {
 		t.Errorf("deployment label 'app': got %q, want %q", deploy.Labels["app"], "cloudflared-test-gw")
 	}
-	if len(deploy.Labels) != 1 {
-		t.Errorf("expected 1 deployment label, got %d", len(deploy.Labels))
+	if deploy.Labels[ManagedByLabelKey] != ManagedByLabelValue {
+		t.Errorf("deployment label %q: got %q, want %q", ManagedByLabelKey, deploy.Labels[ManagedByLabelKey], ManagedByLabelValue)
+	}
+	if len(deploy.Labels) != 2 {
+		t.Errorf("expected 2 deployment labels, got %d", len(deploy.Labels))
 	}
 	if deploy.Spec.Template.Labels["app"] != "cloudflared-test-gw" {
 		t.Errorf("pod template label 'app': got %q, want %q", deploy.Spec.Template.Labels["app"], "cloudflared-test-gw")
@@ -1058,7 +1055,7 @@ func TestCleanup_FailureContinuation(t *testing.T) {
 	}
 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, deploy, secret).Build()
-	mock := newMockClient().withExistingTunnel("tunnel-id", "test-gw")
+	mock := newMockClient().withExistingTunnel("tunnel-id", "default-test-gw")
 	mock.deleteErr = fmt.Errorf("tunnel delete API error")
 
 	r := &GatewayReconciler{
@@ -1206,7 +1203,7 @@ func TestFindAccessConfigForTarget_OldestWins(t *testing.T) {
 		{newer, older},
 		{older, newer},
 	} {
-		cfg := findAccessConfigForTarget(order, gwapiv1.GroupName, "Gateway", "gw")
+		cfg := findAccessConfigForTarget(order, "default", gwapiv1.GroupName, "Gateway", "gw")
 		if cfg == nil {
 			t.Fatalf("expected a matching access config, got nil")
 		}
@@ -1246,7 +1243,7 @@ func TestApplyOriginPolicies_OnlyTargetedRoute(t *testing.T) {
 		makeOriginPolicy("p", "default", "HTTPRoute", "route-targeted",
 			cfv1alpha1.CloudflareOriginPolicySpec{ProxyType: new("socks")}),
 	}
-	applyOriginPolicies(policies, "gw", rules)
+	applyOriginPolicies(policies, "default", "gw", rules)
 
 	if rules[0].OriginRequest != nil {
 		t.Errorf("untargeted route should have nil originRequest, got %+v", rules[0].OriginRequest)
@@ -1267,7 +1264,7 @@ func TestApplyOriginPolicies_MultiHostname(t *testing.T) {
 		makeOriginPolicy("p", "default", "HTTPRoute", "multi-host",
 			cfv1alpha1.CloudflareOriginPolicySpec{DisableChunkedEncoding: new(true)}),
 	}
-	applyOriginPolicies(policies, "gw", rules)
+	applyOriginPolicies(policies, "default", "gw", rules)
 
 	for i, rule := range rules {
 		if rule.OriginRequest == nil || rule.OriginRequest.DisableChunkedEncoding == nil || !*rule.OriginRequest.DisableChunkedEncoding {
@@ -1291,7 +1288,7 @@ func TestApplyOriginPolicies_InheritedPrecedence(t *testing.T) {
 		makeOriginPolicy("route-override", "default", "HTTPRoute", "route",
 			cfv1alpha1.CloudflareOriginPolicySpec{NoHappyEyeballs: new(false)}),
 	}
-	applyOriginPolicies(policies, "gw", rules)
+	applyOriginPolicies(policies, "default", "gw", rules)
 
 	or := rules[0].OriginRequest
 	if or == nil {
@@ -1383,5 +1380,349 @@ func TestServiceToGateways(t *testing.T) {
 	}
 	if got := r.serviceToGateways(context.Background(), &v1.Service{Name: "unused", Namespace: "backends"}); len(got) != 0 {
 		t.Fatalf("unreferenced Service must not enqueue Gateways: %v", got)
+	}
+}
+
+func TestReconcile_NoOpSkipsCloudflareCalls(t *testing.T) {
+	scheme := testScheme()
+	gw := makeGateway("test-gw", "default")
+	gc := makeGatewayClass()
+	route := makeHTTPRoute("web", "default", "test-gw")
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(gw, gc, route).
+		WithStatusSubresource(gw, gc, route).
+		Build()
+	mock := newMockClient()
+	r := &GatewayReconciler{
+		Client:           c,
+		CloudflareClient: mock,
+		ControllerName:   gwapiv1.GatewayController(ControllerName),
+	}
+
+	req := reconcile.Request{Name: "test-gw", Namespace: "default"}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("first reconcile failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	mock.calls = nil
+	mock.mu.Unlock()
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("second reconcile failed: %v", err)
+	}
+	if calls := mock.getCalls(); len(calls) != 0 {
+		t.Fatalf("expected 0 Cloudflare calls on no-op reconcile, got %v", calls)
+	}
+}
+
+func TestReconcile_RejectedAndDetachedRouteStatus(t *testing.T) {
+	scheme := testScheme()
+	gw := makeGateway("test-gw", "default")
+	gc := makeGatewayClass()
+
+	// Route in another namespace is disallowed by default NamespacesFromSame.
+	rejected := makeHTTPRoute("disallowed", "other", "test-gw")
+	rejected.Spec.ParentRefs[0].Namespace = new(gwapiv1.Namespace("default"))
+
+	// Detached route no longer references test-gw, but carries stale parent status.
+	detached := makeHTTPRoute("detached", "default", "some-other-gw")
+	detached.Status.Parents = []gwapiv1.RouteParentStatus{{
+		ParentRef: gwapiv1.ParentReference{
+			Group:     new(gwapiv1.Group(gwapiv1.GroupName)),
+			Kind:      new(gwapiv1.Kind("Gateway")),
+			Namespace: new(gwapiv1.Namespace("default")),
+			Name:      "test-gw",
+		},
+		ControllerName: gwapiv1.GatewayController(ControllerName),
+	}}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(gw, gc, rejected, detached).
+		WithStatusSubresource(gw, gc, rejected, detached).
+		Build()
+	r := &GatewayReconciler{
+		Client:           c,
+		CloudflareClient: newMockClient(),
+		ControllerName:   gwapiv1.GatewayController(ControllerName),
+	}
+
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{Name: "test-gw", Namespace: "default"}); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	var gotRejected gwapiv1.HTTPRoute
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(rejected), &gotRejected); err != nil {
+		t.Fatalf("get rejected route: %v", err)
+	}
+	if len(gotRejected.Status.Parents) != 1 {
+		t.Fatalf("expected 1 parent status on rejected route, got %d", len(gotRejected.Status.Parents))
+	}
+	var foundRejected bool
+	for _, cond := range gotRejected.Status.Parents[0].Conditions {
+		if cond.Type == string(gwapiv1.RouteConditionAccepted) &&
+			cond.Status == metav1.ConditionFalse &&
+			cond.Reason == string(gwapiv1.RouteReasonNotAllowedByListeners) {
+			foundRejected = true
+		}
+	}
+	if !foundRejected {
+		t.Errorf("expected Accepted=False/NotAllowedByListeners on rejected route, got %+v", gotRejected.Status.Parents[0].Conditions)
+	}
+
+	var gotDetached gwapiv1.HTTPRoute
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(detached), &gotDetached); err != nil {
+		t.Fatalf("get detached route: %v", err)
+	}
+	if len(gotDetached.Status.Parents) != 0 {
+		t.Errorf("expected stale parent status pruned on detached route, got %+v", gotDetached.Status.Parents)
+	}
+}
+
+func TestReconcile_PerListenerCounts(t *testing.T) {
+	scheme := testScheme()
+	from := gwapiv1.NamespacesFromSame
+	gw := makeGateway("test-gw", "default")
+	gw.Spec.Listeners = []gwapiv1.Listener{
+		{
+			Name:          "http-a",
+			Port:          80,
+			Protocol:      gwapiv1.HTTPProtocolType,
+			Hostname:      new(gwapiv1.Hostname("a.example.com")),
+			AllowedRoutes: &gwapiv1.AllowedRoutes{Namespaces: &gwapiv1.RouteNamespaces{From: &from}},
+		},
+		{
+			Name:          "http-b",
+			Port:          80,
+			Protocol:      gwapiv1.HTTPProtocolType,
+			Hostname:      new(gwapiv1.Hostname("b.example.com")),
+			AllowedRoutes: &gwapiv1.AllowedRoutes{Namespaces: &gwapiv1.RouteNamespaces{From: &from}},
+		},
+	}
+	gc := makeGatewayClass()
+	routeA := makeHTTPRoute("route-a", "default", "test-gw")
+	routeA.Spec.Hostnames = []gwapiv1.Hostname{"a.example.com"}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(gw, gc, routeA).
+		WithStatusSubresource(gw, gc, routeA).
+		Build()
+	r := &GatewayReconciler{
+		Client:           c,
+		CloudflareClient: newMockClient(),
+		ControllerName:   gwapiv1.GatewayController(ControllerName),
+	}
+
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{Name: "test-gw", Namespace: "default"}); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	var gotGW gwapiv1.Gateway
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(gw), &gotGW); err != nil {
+		t.Fatalf("get gateway: %v", err)
+	}
+	counts := map[gwapiv1.SectionName]int32{}
+	for _, ls := range gotGW.Status.Listeners {
+		counts[ls.Name] = ls.AttachedRoutes
+	}
+	if counts["http-a"] != 1 || counts["http-b"] != 0 {
+		t.Fatalf("listener counts = %v, want http-a=1 http-b=0", counts)
+	}
+}
+
+func TestApplyDeployment_PropagatesAnnotationsAndPreservesServerAnnotations(t *testing.T) {
+	scheme := testScheme()
+	gw := makeGateway("test-gw", "default")
+	existing := BuildCloudflaredDeployment(gw, TunnelSecretName(gw.Name), nil)
+	existing.Annotations = map[string]string{"deployment.kubernetes.io/revision": "3"}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, existing).Build()
+	r := &GatewayReconciler{Client: c, CloudflareClient: newMockClient(), ControllerName: gwapiv1.GatewayController(ControllerName)}
+
+	gw.Spec.Infrastructure = &gwapiv1.GatewayInfrastructure{
+		Annotations: map[gwapiv1.AnnotationKey]gwapiv1.AnnotationValue{
+			"custom.io/owner": "netops",
+		},
+	}
+	desired := BuildCloudflaredDeployment(gw, TunnelSecretName(gw.Name), nil)
+	if err := r.applyDeployment(context.Background(), gw, desired); err != nil {
+		t.Fatalf("applyDeployment failed: %v", err)
+	}
+
+	var got appsv1.Deployment
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(existing), &got); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if got.Annotations["custom.io/owner"] != "netops" {
+		t.Errorf("expected custom.io/owner=netops, got %v", got.Annotations)
+	}
+	if got.Annotations["deployment.kubernetes.io/revision"] != "3" {
+		t.Errorf("expected server annotation preserved, got %v", got.Annotations)
+	}
+}
+
+func TestCrossNamespacePolicyIsolation(t *testing.T) {
+	gw := makeGateway("test-gw", "default")
+	routeDefault := makeHTTPRoute("app", "default", "test-gw")
+	routeOther := makeHTTPRoute("app", "other", "test-gw")
+
+	policies := []cfv1alpha1.CloudflareAccessPolicy{
+		*makeAccessPolicy("default-pol", "default", "default-team", true, nil, "HTTPRoute", "app"),
+	}
+	rules := cfclient.BuildIngressRules([]gwapiv1.HTTPRoute{*routeDefault, *routeOther}, cfclient.NilResolver)
+	rules = applyAccessPolicies(policies, rules, gw)
+
+	if rules[0].OriginRequest == nil || rules[0].OriginRequest.Access == nil || rules[0].OriginRequest.Access.TeamName != "default-team" {
+		t.Errorf("default/app should receive default-team access policy, got %+v", rules[0].OriginRequest)
+	}
+	if rules[1].OriginRequest != nil && rules[1].OriginRequest.Access != nil {
+		t.Errorf("other/app must not receive policy from default namespace, got %+v", rules[1].OriginRequest.Access)
+	}
+}
+
+func TestReconcile_GatewayPolicyAffectedPersisted(t *testing.T) {
+	scheme := testScheme()
+	gw := makeGateway("test-gw", "default")
+	gc := makeGatewayClass()
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(gw, gc).
+		WithStatusSubresource(gw, gc, &cfv1alpha1.CloudflareAccessPolicy{}).
+		Build()
+	r := &GatewayReconciler{
+		Client:           c,
+		CloudflareClient: newMockClient(),
+		ControllerName:   gwapiv1.GatewayController(ControllerName),
+	}
+
+	req := reconcile.Request{Name: "test-gw", Namespace: "default"}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("first reconcile failed: %v", err)
+	}
+
+	// Attach an access policy to the already-reconciled Gateway.
+	pol := makeAccessPolicy("gw-access", "default", "team", true, nil, "Gateway", "test-gw")
+	if err := c.Create(context.Background(), pol); err != nil {
+		t.Fatalf("create policy: %v", err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("second reconcile failed: %v", err)
+	}
+
+	var gotGW gwapiv1.Gateway
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(gw), &gotGW); err != nil {
+		t.Fatalf("get gateway: %v", err)
+	}
+	var found bool
+	for _, cond := range gotGW.Status.Conditions {
+		if cond.Type == accessPolicyAffectedConditionType && cond.Status == metav1.ConditionTrue {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected %s=True persisted on Gateway, got %+v", accessPolicyAffectedConditionType, gotGW.Status.Conditions)
+	}
+}
+
+func TestReconcile_LegacyTunnelAdopted(t *testing.T) {
+	scheme := testScheme()
+	gw := makeGateway("test-gw", "default")
+	gw.Status.Addresses = []gwapiv1.GatewayStatusAddress{{
+		Type:  new(gwapiv1.HostnameAddressType),
+		Value: "legacy-id.cfargotunnel.com",
+	}}
+	gc := makeGatewayClass()
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(gw, gc).
+		WithStatusSubresource(gw, gc, &cfv1alpha1.CloudflareAccessPolicy{}).
+		Build()
+	mock := newMockClient().withExistingTunnel("legacy-id", "test-gw")
+	r := &GatewayReconciler{
+		Client:           c,
+		CloudflareClient: mock,
+		ControllerName:   gwapiv1.GatewayController(ControllerName),
+	}
+
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{Name: "test-gw", Namespace: "default"}); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	for _, call := range mock.getCalls() {
+		if call.method == "CreateTunnel" {
+			t.Fatal("legacy tunnel should be adopted instead of creating a new tunnel")
+		}
+	}
+}
+
+func TestBuildDeployment_ControllerLabelsProtectedAndTCPProtocol(t *testing.T) {
+	gw := makeGateway("test-gw", "default")
+	gw.Spec.Infrastructure = &gwapiv1.GatewayInfrastructure{
+		Labels: map[gwapiv1.LabelKey]gwapiv1.LabelValue{
+			"app":                               "hijacked",
+			gwapiv1.LabelKey(ManagedByLabelKey): "someone-else",
+		},
+	}
+	deploy := BuildCloudflaredDeployment(gw, "test-secret", nil)
+	if deploy.Labels[ManagedByLabelKey] != ManagedByLabelValue {
+		t.Errorf("managed-by label overwritten: %q", deploy.Labels[ManagedByLabelKey])
+	}
+	if deploy.Spec.Template.Labels["app"] != "cloudflared-test-gw" {
+		t.Errorf("pod app label overwritten: %q", deploy.Spec.Template.Labels["app"])
+	}
+	if deploy.Spec.Template.Spec.Containers[0].Ports[0].Protocol != v1.ProtocolTCP {
+		t.Errorf("metrics port protocol = %q, want TCP", deploy.Spec.Template.Spec.Containers[0].Ports[0].Protocol)
+	}
+}
+
+func TestRouteEventToGateways_IncludesStatusParents(t *testing.T) {
+	r := &GatewayReconciler{ControllerName: gwapiv1.GatewayController(ControllerName)}
+	route := &gwapiv1.HTTPRoute{
+		Name:      "web",
+		Namespace: "apps",
+		Status: gwapiv1.HTTPRouteStatus{
+			RouteStatus: gwapiv1.RouteStatus{
+				Parents: []gwapiv1.RouteParentStatus{{
+					ParentRef: gwapiv1.ParentReference{
+						Namespace: new(gwapiv1.Namespace("gateways")),
+						Name:      "detached-gw",
+					},
+					ControllerName: gwapiv1.GatewayController(ControllerName),
+				}},
+			},
+		},
+	}
+	reqs := r.routeEventToGateways(context.Background(), route)
+	if len(reqs) != 1 || reqs[0].Namespace != "gateways" || reqs[0].Name != "detached-gw" {
+		t.Fatalf("expected detached Gateway gateways/detached-gw enqueued, got %+v", reqs)
+	}
+}
+
+func TestApplyDeployment_PreservesPodTemplateAnnotationsAndTokenHash(t *testing.T) {
+	scheme := testScheme()
+	gw := makeGateway("test-gw", "default")
+	existing := BuildCloudflaredDeployment(gw, TunnelSecretName(gw.Name), nil)
+	existing.Spec.Template.Annotations = map[string]string{
+		"kubectl.kubernetes.io/restartedAt": "2026-01-01T00:00:00Z",
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, existing).Build()
+	r := &GatewayReconciler{Client: c, CloudflareClient: newMockClient(), ControllerName: gwapiv1.GatewayController(ControllerName)}
+
+	desired := BuildCloudflaredDeployment(gw, TunnelSecretName(gw.Name), nil)
+	setDeploymentTokenHash(desired, "sample-token")
+	if err := r.applyDeployment(context.Background(), gw, desired); err != nil {
+		t.Fatalf("applyDeployment failed: %v", err)
+	}
+
+	var got appsv1.Deployment
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(existing), &got); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if got.Spec.Template.Annotations[tokenHashAnnotation] == "" {
+		t.Error("expected token-hash pod template annotation")
+	}
+	if got.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] != "2026-01-01T00:00:00Z" {
+		t.Errorf("expected restartedAt pod annotation preserved, got %v", got.Spec.Template.Annotations)
 	}
 }

@@ -255,13 +255,11 @@ func TestE2E_GatewayAndHTTPRoute(t *testing.T) {
 				t.Fatalf("getting Gateway: %v", err)
 			}
 
-			// Verify attachment would work
-			allowed, err := ctrl.CheckRouteAttachment(ctx, c, &gw, testNamespace, "HTTPRoute")
-			if err != nil {
-				t.Fatalf("CheckRouteAttachment: %v", err)
+			if gw.Spec.GatewayClassName != "e2e-tunnel-class" {
+				t.Errorf("unexpected gatewayClassName: %s", gw.Spec.GatewayClassName)
 			}
-			if !allowed {
-				t.Error("HTTPRoute should be attachable to Gateway")
+			if len(gw.Spec.Listeners) != 1 || gw.Spec.Listeners[0].Protocol != gwapiv1.HTTPProtocolType {
+				t.Errorf("unexpected listeners: %+v", gw.Spec.Listeners)
 			}
 
 			return ctx

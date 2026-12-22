@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 
@@ -18,6 +20,23 @@ const ContainerImage = "cloudflare/cloudflared:2026.10.3"
 
 // defaultMetricsPort is the default cloudflared metrics port.
 const defaultMetricsPort int32 = 2000
+
+// tokenHashAnnotation records a hash of the tunnel token on the pod template so
+// token rotations trigger a rolling restart of cloudflared pods.
+const tokenHashAnnotation = "cloudflared-gateway.jan0ski.net/token-hash"
+
+// setDeploymentTokenHash stamps the SHA-256 hex digest of token onto the
+// Deployment's pod template annotations.
+func setDeploymentTokenHash(deploy *appsv1.Deployment, token string) {
+	if token == "" {
+		return
+	}
+	sum := sha256.Sum256([]byte(token))
+	if deploy.Spec.Template.Annotations == nil {
+		deploy.Spec.Template.Annotations = make(map[string]string)
+	}
+	deploy.Spec.Template.Annotations[tokenHashAnnotation] = hex.EncodeToString(sum[:])
+}
 
 // DeploymentName returns the cloudflared Deployment name for a Gateway.
 func DeploymentName(gwName string) string {
@@ -51,24 +70,20 @@ func BuildCloudflaredDeployment(gw *gwapiv1.Gateway, secretName string, cfg *cfv
 	args = append(args, "run")
 
 	deployName := DeploymentName(gw.Name)
-	// selectorLabels is immutable on a Deployment, so it must stay fixed: it only
-	// ever carries the identity label. PodLabels and Gateway infrastructure labels
-	// are layered onto the object/template labels only, never the selector.
+	// selectorLabels is immutable on a Deployment, so it only carries the
+	// identity label. Managed-by, PodLabels, and Gateway infrastructure labels
+	// are applied to the object/template labels only, never the selector.
 	selectorLabels := map[string]string{"app": deployName}
-	labels := map[string]string{"app": deployName}
+	deployLabels := map[string]string{
+		"app":             deployName,
+		ManagedByLabelKey: ManagedByLabelValue,
+	}
+	podLabels := map[string]string{"app": deployName}
 
 	deployment := &appsv1.Deployment{
 		Name:      deployName,
 		Namespace: gw.Namespace,
-		Labels:    labels,
-		OwnerReferences: []metav1.OwnerReference{{
-			APIVersion:         "gateway.networking.k8s.io/v1",
-			Kind:               "Gateway",
-			Name:               gw.Name,
-			UID:                gw.UID,
-			Controller:         new(true),
-			BlockOwnerDeletion: new(true),
-		}},
+		Labels:    deployLabels,
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Selector: &metav1.LabelSelector{
@@ -76,7 +91,7 @@ func BuildCloudflaredDeployment(gw *gwapiv1.Gateway, secretName string, cfg *cfv
 			},
 			Template: v1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: labels,
+					Labels: podLabels,
 				},
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{{
@@ -107,6 +122,7 @@ func BuildCloudflaredDeployment(gw *gwapiv1.Gateway, secretName string, cfg *cfv
 						Ports: []v1.ContainerPort{{
 							Name:          "metrics",
 							ContainerPort: metricsPort,
+							Protocol:      v1.ProtocolTCP,
 						}},
 					}},
 				},
@@ -165,6 +181,11 @@ func BuildCloudflaredDeployment(gw *gwapiv1.Gateway, secretName string, cfg *cfv
 			}
 		}
 	}
+
+	// Re-apply required controller labels so user labels cannot break
+	// selector matching on the pod template or evict the Deployment from the scoped cache.
+	deployment.Labels[ManagedByLabelKey] = ManagedByLabelValue
+	deployment.Spec.Template.Labels["app"] = deployName
 
 	return deployment
 }

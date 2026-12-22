@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	cfclient "github.com/mccormickt/cloudflared-gateway/internal/cloudflare"
@@ -13,14 +14,11 @@ import (
 
 const (
 	// annotationDNSManaged, when set to "false" on a Gateway, opts that Gateway
-	// out of DNS management even while the controller-wide flag is on, so its DNS
-	// can be managed by hand.
+	// out of DNS management even while the controller-wide flag is on.
 	annotationDNSManaged = "cloudflared-gateway.jan0ski.net/dns-managed"
 
-	// ownerCommentPrefix tags DNS records this controller creates. The full
-	// comment includes the owning Gateway's UID so records are only ever updated
-	// or deleted by the Gateway that created them; records without this exact
-	// comment are never touched.
+	// ownerCommentPrefix tags DNS records this controller creates with the owning
+	// Gateway's UID so only records created by this Gateway are updated or deleted.
 	ownerCommentPrefix = "cloudflared-gateway:owner="
 
 	// cfargotunnelSuffix is appended to a tunnel ID to form the CNAME target.
@@ -32,16 +30,13 @@ func ownerComment(gw *gwapiv1.Gateway) string {
 	return ownerCommentPrefix + string(gw.UID)
 }
 
-// gatewayDNSEnabled reports whether DNS management applies to this Gateway. It is
-// on by default (when the controller flag is set) and only disabled by an
-// explicit dns-managed="false" annotation.
+// gatewayDNSEnabled reports whether DNS management applies to this Gateway.
 func gatewayDNSEnabled(gw *gwapiv1.Gateway) bool {
 	return !strings.EqualFold(gw.Annotations[annotationDNSManaged], "false")
 }
 
-// collectRouteHostnames returns the deduplicated, normalized set of hostnames
-// served by the Gateway's attached HTTP/gRPC/TLS routes. TCPRoutes are
-// port-based and carry no hostnames, so they contribute nothing.
+// collectRouteHostnames returns the sorted, deduplicated, normalized set of
+// hostnames served by the Gateway's attached HTTP/gRPC/TLS routes.
 func collectRouteHostnames(httpRoutes []gwapiv1.HTTPRoute, grpcRoutes []gwapiv1.GRPCRoute, tlsRoutes []gwapiv1.TLSRoute) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -64,12 +59,11 @@ func collectRouteHostnames(httpRoutes []gwapiv1.HTTPRoute, grpcRoutes []gwapiv1.
 	for i := range tlsRoutes {
 		add(tlsRoutes[i].Spec.Hostnames)
 	}
+	slices.Sort(out)
 	return out
 }
 
 // matchZone returns the zone whose name is the longest DNS suffix of hostname.
-// e.g. for "a.b.example.com" with zones "example.com" and "b.example.com", the
-// latter wins.
 func matchZone(hostname string, zones []cfclient.Zone) (cfclient.Zone, bool) {
 	var best cfclient.Zone
 	found := false
@@ -87,13 +81,8 @@ func matchZone(hostname string, zones []cfclient.Zone) (cfclient.Zone, bool) {
 }
 
 // planDNSChanges diffs the desired records for a single zone against the zone's
-// current records, restricting mutations to records this controller owns
-// (matched by ownerComment). It returns the change set plus the names of any
-// desired records that collide with a record owned by someone else (never
-// clobbered).
+// current records, restricting mutations to records this controller owns.
 func planDNSChanges(desired, current []cfclient.DNSRecord, ownerComment string) (cfclient.DNSChanges, []string) {
-	// Index current records by name. When a name somehow has both an owned and an
-	// unowned record, prefer the owned one for matching.
 	currentByName := map[string]cfclient.DNSRecord{}
 	for _, r := range current {
 		if existing, ok := currentByName[r.Name]; ok && existing.Comment == ownerComment {
@@ -120,7 +109,6 @@ func planDNSChanges(desired, current []cfclient.DNSRecord, ownerComment string) 
 		}
 	}
 
-	// Prune owned records in this zone whose name is no longer desired.
 	for _, r := range current {
 		if r.Comment == ownerComment && !desiredNames[r.Name] {
 			changes.Deletes = append(changes.Deletes, r)
@@ -131,33 +119,28 @@ func planDNSChanges(desired, current []cfclient.DNSRecord, ownerComment string) 
 
 // reconcileDNS ensures a proxied CNAME (hostname → <tunnelID>.cfargotunnel.com)
 // exists for each attached route hostname, and prunes owned records for
-// hostnames no longer served across every accessible zone. It is a no-op unless
-// DNS management is enabled for the Gateway.
-//
-// Work is best-effort per zone: a failure in one zone does not stop the others,
-// and the first error is returned so the Gateway requeues.
-func (r *GatewayReconciler) reconcileDNS(ctx context.Context, gw *gwapiv1.Gateway, tunnelID string, hostnames []string) error {
+// hostnames no longer served. When knownZones is non-nil, only zones that hold
+// desired hostnames or previously owned records are queried.
+func (r *GatewayReconciler) reconcileDNS(ctx context.Context, gw *gwapiv1.Gateway, tunnelID string, hostnames []string, knownZones map[string]bool) (map[string]bool, error) {
 	if !r.ManageDNS || !gatewayDNSEnabled(gw) || tunnelID == "" {
-		return nil
+		return knownZones, nil
 	}
 	logger := log.FromContext(ctx)
 
 	zones, err := r.CloudflareClient.ListZones(ctx)
 	if err != nil {
-		return fmt.Errorf("listing zones: %w", err)
+		return knownZones, fmt.Errorf("listing zones: %w", err)
 	}
 
 	owner := ownerComment(gw)
 	target := cfclient.NormalizeDNSName(tunnelID + cfargotunnelSuffix)
 
-	// Group desired records by the zone that should hold them.
 	desiredByZone := map[string][]cfclient.DNSRecord{}
 	for _, h := range hostnames {
 		name := cfclient.NormalizeDNSName(h)
 		if name == "" {
 			continue
 		}
-		// Wildcard DNS is managed separately from concrete route hostnames.
 		if strings.HasPrefix(name, "*.") {
 			logger.Info("Skipping DNS for wildcard hostname; manage it manually", "hostname", name)
 			continue
@@ -176,13 +159,22 @@ func (r *GatewayReconciler) reconcileDNS(ctx context.Context, gw *gwapiv1.Gatewa
 		})
 	}
 
+	activeZones := map[string]bool{}
+	listFailed := false
 	var firstErr error
 	for _, zone := range zones {
+		if knownZones != nil && len(desiredByZone[zone.ID]) == 0 && !knownZones[zone.ID] {
+			continue
+		}
 		current, err := r.CloudflareClient.ListDNSRecords(ctx, zone.ID)
 		if err != nil {
 			logger.Error(err, "Failed to list DNS records", "zone", zone.Name)
+			listFailed = true
 			if firstErr == nil {
 				firstErr = fmt.Errorf("listing DNS records in zone %q: %w", zone.Name, err)
+			}
+			if knownZones[zone.ID] || len(desiredByZone[zone.ID]) > 0 {
+				activeZones[zone.ID] = true
 			}
 			continue
 		}
@@ -194,6 +186,9 @@ func (r *GatewayReconciler) reconcileDNS(ctx context.Context, gw *gwapiv1.Gatewa
 				firstErr = fmt.Errorf("DNS record %q in zone %q is not managed by Gateway %s/%s", name, zone.Name, gw.Namespace, gw.Name)
 			}
 		}
+		if len(desiredByZone[zone.ID]) > 0 {
+			activeZones[zone.ID] = true
+		}
 		if changes.Empty() {
 			continue
 		}
@@ -202,16 +197,19 @@ func (r *GatewayReconciler) reconcileDNS(ctx context.Context, gw *gwapiv1.Gatewa
 			if firstErr == nil {
 				firstErr = fmt.Errorf("applying DNS changes in zone %q: %w", zone.Name, err)
 			}
+			activeZones[zone.ID] = true
 			continue
 		}
 		logger.Info("Applied DNS changes", "zone", zone.Name,
 			"created", len(changes.Creates), "updated", len(changes.Updates), "deleted", len(changes.Deletes))
 	}
-	return firstErr
+	if knownZones == nil && listFailed {
+		return nil, firstErr
+	}
+	return activeZones, firstErr
 }
 
 // teardownDNS deletes every DNS record owned by this Gateway across all zones.
-// Used during finalizer cleanup; best-effort, returning the first error.
 func (r *GatewayReconciler) teardownDNS(ctx context.Context, gw *gwapiv1.Gateway) error {
 	if !r.ManageDNS {
 		return nil
