@@ -47,17 +47,24 @@ type BuiltRule struct {
 	Specificity    MatchSpecificity
 
 	// UnsupportedMatch is true when the source match used a dimension Cloudflare
-	// cannot enforce (method, header, or query-param match). The rule is still
-	// emitted (degraded to hostname+path) but the route's status reflects this.
+	// cannot enforce (method, header, or query-param match) or an invalid regex.
 	UnsupportedMatch bool
+
+	// InvalidRegex is true when a regular expression path or gRPC method match
+	// failed regexp.Compile. Invalid rules are omitted from the pushed tunnel
+	// configuration so one bad route cannot reject the entire Gateway config.
+	InvalidRegex bool
 }
 
-// ToIngressRules projects builder-stage rules down to the plain IngressRule slice
-// pushed to the Cloudflare configuration API.
+// ToIngressRules projects valid builder-stage rules down to the plain
+// IngressRule slice pushed to the Cloudflare configuration API.
 func ToIngressRules(rules []BuiltRule) []IngressRule {
-	out := make([]IngressRule, len(rules))
+	out := make([]IngressRule, 0, len(rules))
 	for i := range rules {
-		out[i] = rules[i].IngressRule
+		if rules[i].InvalidRegex {
+			continue
+		}
+		out = append(out, rules[i].IngressRule)
 	}
 	return out
 }

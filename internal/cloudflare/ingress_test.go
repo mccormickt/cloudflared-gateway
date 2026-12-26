@@ -711,9 +711,42 @@ func TestBuildGRPCIngressRules_RegexMatch(t *testing.T) {
 	if len(rules) != 1 {
 		t.Fatalf("expected 1 rule, got %d", len(rules))
 	}
-	// Regex values passed through as-is
-	if rules[0].Path != `^/mypackage\.My.*/Get.*$` {
-		t.Errorf("path: got %q, want %q", rules[0].Path, `^/mypackage\.My.*/Get.*$`)
+	// Regex components are wrapped in non-capturing groups so alternations cannot break anchors.
+	if rules[0].Path != `^/(?:mypackage\.My.*)/(?:Get.*)$` {
+		t.Errorf("path: got %q, want %q", rules[0].Path, `^/(?:mypackage\.My.*)/(?:Get.*)$`)
+	}
+}
+
+func TestBuildIngressRules_InvalidRegexAndWeightZero(t *testing.T) {
+	regexType := gwapiv1.PathMatchRegularExpression
+	badPattern := "[unclosed"
+	port := gwapiv1.PortNumber(80)
+	route := gwapiv1.HTTPRoute{
+		Name:      "bad-regex",
+		Namespace: "default",
+		Spec: gwapiv1.HTTPRouteSpec{
+			Hostnames: []gwapiv1.Hostname{"bad.example.com"},
+			Rules: []gwapiv1.HTTPRouteRule{{
+				BackendRefs: []gwapiv1.HTTPBackendRef{
+					{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "zero-svc", Port: &port}, Weight: new(int32(0))},
+					{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "live-svc", Port: &port}, Weight: new(int32(10))},
+				},
+				Matches: []gwapiv1.HTTPRouteMatch{{
+					Path: &gwapiv1.HTTPPathMatch{Type: &regexType, Value: &badPattern},
+				}},
+			}},
+		},
+	}
+
+	rules := BuildIngressRules([]gwapiv1.HTTPRoute{route}, NilResolver)
+	if len(rules) != 1 || !rules[0].InvalidRegex || !rules[0].UnsupportedMatch {
+		t.Fatalf("expected 1 rule flagged InvalidRegex+UnsupportedMatch, got %+v", rules)
+	}
+	if rules[0].Service != "http://live-svc.default:80" {
+		t.Errorf("expected weight=0 backend skipped in favor of live-svc, got %q", rules[0].Service)
+	}
+	if projected := ToIngressRules(rules); len(projected) != 0 {
+		t.Errorf("invalid regex rule must be omitted from ToIngressRules, got %+v", projected)
 	}
 }
 

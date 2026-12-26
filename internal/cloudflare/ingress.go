@@ -32,13 +32,14 @@ func BuildTunnelToken(accountID, tunnelID string, secret []byte) string {
 // builtMatch is the per-match intermediate produced by extractMatches: the
 // Cloudflare path pattern plus the Gateway API specificity of that match.
 type builtMatch struct {
-	path        string
-	kind        pathKind
-	litLen      int
-	methodMatch bool
-	headerCount int
-	queryCount  int
-	unsupported bool // match used a dimension Cloudflare can't enforce
+	path         string
+	kind         pathKind
+	litLen       int
+	methodMatch  bool
+	headerCount  int
+	queryCount   int
+	unsupported  bool // match used a dimension Cloudflare can't enforce or invalid regex
+	invalidRegex bool // pattern failed regexp.Compile
 }
 
 // BuildIngressRules converts HTTPRoutes into Cloudflare tunnel ingress rules,
@@ -204,6 +205,7 @@ func fanOutHTTPFamily(kind, name, routeNS string, created time.Time, ruleIndex i
 				QueryCount:    m.queryCount,
 			},
 			UnsupportedMatch: m.unsupported,
+			InvalidRegex:     m.invalidRegex,
 		})
 	}
 
@@ -315,27 +317,36 @@ func resolveServiceAndOrigin(id refIdentity, routeNS, routeKind string, resolve 
 }
 
 func backendRefToTCPService(refs []gwapiv1.BackendRef, routeNS string, resolve BackendResolver) (string, *OriginRequest, bool) {
-	if len(refs) == 0 {
-		return "http_status:503", nil, false
+	for i := range refs {
+		if refs[i].Weight != nil && *refs[i].Weight == 0 {
+			continue
+		}
+		id := identFromBackendObjectRef(refs[i].BackendObjectReference, routeNS)
+		return resolveServiceAndOrigin(id, routeNS, "TCPRoute", resolve, "tcp", 0, true)
 	}
-	id := identFromBackendObjectRef(refs[0].BackendObjectReference, routeNS)
-	return resolveServiceAndOrigin(id, routeNS, "TCPRoute", resolve, "tcp", 0, true)
+	return "http_status:503", nil, false
 }
 
 func backendRefToService(refs []gwapiv1.HTTPBackendRef, routeNS string, resolve BackendResolver) (string, *OriginRequest, bool) {
-	if len(refs) == 0 {
-		return "http_status:503", nil, false
+	for i := range refs {
+		if refs[i].Weight != nil && *refs[i].Weight == 0 {
+			continue
+		}
+		id := identFromBackendObjectRef(refs[i].BackendObjectReference, routeNS)
+		return resolveServiceAndOrigin(id, routeNS, "HTTPRoute", resolve, "http", 80, false)
 	}
-	id := identFromBackendObjectRef(refs[0].BackendObjectReference, routeNS)
-	return resolveServiceAndOrigin(id, routeNS, "HTTPRoute", resolve, "http", 80, false)
+	return "http_status:503", nil, false
 }
 
 func backendRefToTLSService(refs []gwapiv1.BackendRef, routeNS string, resolve BackendResolver) (string, *OriginRequest, bool) {
-	if len(refs) == 0 {
-		return "http_status:503", nil, false
+	for i := range refs {
+		if refs[i].Weight != nil && *refs[i].Weight == 0 {
+			continue
+		}
+		id := identFromBackendObjectRef(refs[i].BackendObjectReference, routeNS)
+		return resolveServiceAndOrigin(id, routeNS, "TLSRoute", resolve, "https", 443, false)
 	}
-	id := identFromBackendObjectRef(refs[0].BackendObjectReference, routeNS)
-	return resolveServiceAndOrigin(id, routeNS, "TLSRoute", resolve, "https", 443, false)
+	return "http_status:503", nil, false
 }
 
 // extractMatches converts an HTTPRoute rule's matches into per-match path
@@ -397,6 +408,11 @@ func applyPathMatch(bm *builtMatch, p *gwapiv1.HTTPPathMatch) {
 		bm.kind = pathPrefix
 		bm.litLen = len(prefix)
 	case gwapiv1.PathMatchRegularExpression:
+		if _, err := regexp.Compile(value); err != nil {
+			bm.invalidRegex = true
+			bm.unsupported = true
+			return
+		}
 		bm.path = value
 		bm.kind = pathRegex
 		bm.litLen = len(value)
@@ -428,11 +444,14 @@ func extractHostRewrite(filters []gwapiv1.HTTPRouteFilter) *string {
 }
 
 func grpcBackendRefToService(refs []gwapiv1.GRPCBackendRef, routeNS string, resolve BackendResolver) (string, *OriginRequest, bool) {
-	if len(refs) == 0 {
-		return "http_status:503", nil, false
+	for i := range refs {
+		if refs[i].Weight != nil && *refs[i].Weight == 0 {
+			continue
+		}
+		id := identFromBackendObjectRef(refs[i].BackendObjectReference, routeNS)
+		return resolveServiceAndOrigin(id, routeNS, "GRPCRoute", resolve, "http", 80, false)
 	}
-	id := identFromBackendObjectRef(refs[0].BackendObjectReference, routeNS)
-	return resolveServiceAndOrigin(id, routeNS, "GRPCRoute", resolve, "http", 80, false)
+	return "http_status:503", nil, false
 }
 
 // extractGRPCMatches converts a GRPCRoute rule's matches into per-match path
@@ -446,7 +465,11 @@ func extractGRPCMatches(matches []gwapiv1.GRPCRouteMatch) []builtMatch {
 	out := make([]builtMatch, 0, len(matches))
 	for _, m := range matches {
 		bm := builtMatch{}
-		if path := grpcMethodPath(m.Method); path != "" {
+		path, valid := grpcMethodPath(m.Method)
+		if !valid {
+			bm.invalidRegex = true
+			bm.unsupported = true
+		} else if path != "" {
 			bm.path = path
 			bm.kind = pathRegex
 			bm.litLen = len(path)
@@ -458,11 +481,11 @@ func extractGRPCMatches(matches []gwapiv1.GRPCRouteMatch) []builtMatch {
 }
 
 // grpcMethodPath builds the Cloudflare path regex for a gRPC method match, or ""
-// when there is nothing to match. Exact matches escape dots; regex matches pass
-// through as-is.
-func grpcMethodPath(mm *gwapiv1.GRPCMethodMatch) string {
+// when there is nothing to match. Exact matches escape regex metacharacters;
+// regex matches wrap components in non-capturing groups and validate with regexp.Compile.
+func grpcMethodPath(mm *gwapiv1.GRPCMethodMatch) (string, bool) {
 	if mm == nil {
-		return ""
+		return "", true
 	}
 	matchType := gwapiv1.GRPCMethodMatchExact
 	if mm.Type != nil {
@@ -477,32 +500,37 @@ func grpcMethodPath(mm *gwapiv1.GRPCMethodMatch) string {
 		method = *mm.Method
 	}
 	if svc == "" && method == "" {
-		return ""
+		return "", true
 	}
 
 	switch matchType {
 	case gwapiv1.GRPCMethodMatchExact:
-		escapedSvc := strings.ReplaceAll(svc, ".", "\\.")
-		escapedMethod := strings.ReplaceAll(method, ".", "\\.")
+		escapedSvc := regexp.QuoteMeta(svc)
+		escapedMethod := regexp.QuoteMeta(method)
 		switch {
 		case svc != "" && method != "":
-			return "^/" + escapedSvc + "/" + escapedMethod + "$"
+			return "^/" + escapedSvc + "/" + escapedMethod + "$", true
 		case svc != "":
-			return "^/" + escapedSvc + "/"
+			return "^/" + escapedSvc + "/", true
 		default:
-			return "^.*/" + escapedMethod + "$"
+			return "^.*/" + escapedMethod + "$", true
 		}
 	case gwapiv1.GRPCMethodMatchRegularExpression:
+		var pattern string
 		switch {
 		case svc != "" && method != "":
-			return "^/" + svc + "/" + method + "$"
+			pattern = "^/(?:" + svc + ")/(?:" + method + ")$"
 		case svc != "":
-			return "^/" + svc + "/"
+			pattern = "^/(?:" + svc + ")/"
 		default:
-			return "^.*/" + method + "$"
+			pattern = "^.*/(?:" + method + ")$"
 		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			return "", false
+		}
+		return pattern, true
 	}
-	return ""
+	return "", true
 }
 
 func buildOriginRequest(hostRewrite *string) *OriginRequest {

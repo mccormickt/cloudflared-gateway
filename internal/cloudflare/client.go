@@ -106,8 +106,13 @@ func (c *client) GetTunnelByName(ctx context.Context, name string) (Tunnel, erro
 	return Tunnel{}, ErrTunnelNotFound
 }
 
-// DeleteTunnel deletes a Cloudflare tunnel by ID.
+// DeleteTunnel removes active tunnel connections and deletes a Cloudflare tunnel by ID.
 func (c *client) DeleteTunnel(ctx context.Context, id string) error {
+	if _, err := c.api.ZeroTrust.Tunnels.Cloudflared.Connections.Delete(ctx, id, zero_trust.TunnelCloudflaredConnectionDeleteParams{
+		AccountID: cf.F(c.accountID),
+	}); err != nil {
+		return fmt.Errorf("cleaning connections for tunnel %s: %w", id, err)
+	}
 	if _, err := c.api.ZeroTrust.Tunnels.Cloudflared.Delete(ctx, id, zero_trust.TunnelCloudflaredDeleteParams{
 		AccountID: cf.F(c.accountID),
 	}); err != nil {
