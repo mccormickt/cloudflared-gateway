@@ -58,6 +58,23 @@ func (r *GatewayReconciler) listOriginPolicies(ctx context.Context, gw *gwapiv1.
 	return out, nil
 }
 
+// acceptedOriginPolicies filters policies to those accepted under GEP-713
+// conflict resolution against valid targets.
+func acceptedOriginPolicies(policies []cfv1alpha1.CloudflareOriginPolicy, valid map[string]bool) []cfv1alpha1.CloudflareOriginPolicy {
+	all := make([]policyTarget, len(policies))
+	for i := range policies {
+		all[i] = policyTarget{obj: &policies[i], refs: policies[i].Spec.TargetRefs}
+	}
+	winners := buildPolicyWinners(all, valid)
+	var accepted []cfv1alpha1.CloudflareOriginPolicy
+	for i := range policies {
+		if ok, _, _ := evaluatePolicyAcceptanceWithWinners(all[i], winners, valid); ok {
+			accepted = append(accepted, policies[i])
+		}
+	}
+	return accepted
+}
+
 // originRequestFromPolicy translates a CloudflareOriginPolicy spec into the
 // controller's SDK-agnostic domain OriginRequest.
 func originRequestFromPolicy(p *cfv1alpha1.CloudflareOriginPolicy) *cfclient.OriginRequest {
@@ -84,59 +101,29 @@ func originRequestFromPolicy(p *cfv1alpha1.CloudflareOriginPolicy) *cfclient.Ori
 	return o
 }
 
-// originPolicyForTarget returns the winning CloudflareOriginPolicy in targetNS
-// targeting the given kind/name, or nil (oldest wins per GEP-713).
-func originPolicyForTarget(policies []cfv1alpha1.CloudflareOriginPolicy, targetNS, kind, name string) *cfv1alpha1.CloudflareOriginPolicy {
-	if targetNS == "" {
-		targetNS = "default"
-	}
-	var winner *cfv1alpha1.CloudflareOriginPolicy
-	for i := range policies {
-		pNS := policies[i].Namespace
-		if pNS == "" {
-			pNS = "default"
-		}
-		if pNS != targetNS || !targetsResource(policies[i].Spec.TargetRefs, gwapiv1.GroupName, kind, name) {
-			continue
-		}
-		if winner == nil || policyOlderThan(&policies[i], winner) {
-			winner = &policies[i]
-		}
-	}
-	return winner
-}
-
-// effectiveOriginRequest resolves the inherited origin config for a route:
-// a Gateway-level policy provides defaults, a route-level policy overrides them.
-func effectiveOriginRequest(policies []cfv1alpha1.CloudflareOriginPolicy, gwNS, gwName, routeNS, routeKind, routeName string) *cfclient.OriginRequest {
-	var gwCfg, routeCfg *cfclient.OriginRequest
-	if p := originPolicyForTarget(policies, gwNS, "Gateway", gwName); p != nil {
-		gwCfg = originRequestFromPolicy(p)
-	}
-	if p := originPolicyForTarget(policies, routeNS, routeKind, routeName); p != nil {
-		routeCfg = originRequestFromPolicy(p)
-	}
-	return cfclient.MergeOriginRequest(routeCfg, gwCfg)
-}
-
 // patchOriginPolicyStatuses sets GEP-713 ancestor status on CloudflareOriginPolicy
-// resources that target this Gateway or one of its attached routes, skipping
-// no-op status writes. Returns the set of target keys (namespace/kind/name)
-// affected by an accepted policy.
+// resources that target this Gateway or one of its attached routes, using
+// Status().Patch and skipping no-op writes.
 func (r *GatewayReconciler) patchOriginPolicyStatuses(ctx context.Context, policies []cfv1alpha1.CloudflareOriginPolicy, gw *gwapiv1.Gateway, valid map[string]bool) (map[string]bool, error) {
 	logger := log.FromContext(ctx)
 	all := make([]policyTarget, len(policies))
 	for i := range policies {
 		all[i] = policyTarget{obj: &policies[i], refs: policies[i].Spec.TargetRefs}
 	}
+	winners := buildPolicyWinners(all, valid)
 
+	type evalResult struct {
+		accepted bool
+		reason   string
+		msg      string
+	}
+	results := make([]evalResult, len(policies))
 	routeOverrideExists := false
 	for i := range policies {
-		if targetsAnyRoute(all[i].refs) {
-			if accepted, _, _ := evaluatePolicyAcceptance(all[i], all, valid); accepted {
-				routeOverrideExists = true
-				break
-			}
+		accepted, reason, msg := evaluatePolicyAcceptanceWithWinners(all[i], winners, valid)
+		results[i] = evalResult{accepted: accepted, reason: reason, msg: msg}
+		if accepted && targetsAnyAttachedRoute(policies[i].Namespace, all[i].refs, valid) {
+			routeOverrideExists = true
 		}
 	}
 
@@ -144,11 +131,11 @@ func (r *GatewayReconciler) patchOriginPolicyStatuses(ctx context.Context, polic
 	affected := map[string]bool{}
 	var firstErr error
 	for i := range policies {
-		prev := policies[i].Status.DeepCopy()
-		accepted, reason, msg := evaluatePolicyAcceptance(all[i], all, valid)
-		if reason == "TargetNotFound" {
+		orig := policies[i].DeepCopy()
+		res := results[i]
+		if res.reason == "TargetNotFound" {
 			if removeAncestor(&policies[i].Status, ancestor, r.ControllerName) {
-				if err := r.Client.Status().Update(ctx, &policies[i]); err != nil {
+				if err := r.Client.Status().Patch(ctx, &policies[i], client.MergeFrom(orig)); err != nil {
 					logger.Error(err, "Failed to prune stale CloudflareOriginPolicy ancestor status", "policy", policies[i].Name)
 					if firstErr == nil {
 						firstErr = err
@@ -158,20 +145,20 @@ func (r *GatewayReconciler) patchOriginPolicyStatuses(ctx context.Context, polic
 			continue
 		}
 		upsertAncestorCondition(&policies[i].Status, ancestor, r.ControllerName,
-			acceptedCondition(policies[i].Generation, accepted, reason, msg))
+			acceptedCondition(policies[i].Generation, res.accepted, res.reason, res.msg))
 		if policies[i].Namespace == gw.Namespace && targetsResource(all[i].refs, gwapiv1.GroupName, "Gateway", gw.Name) {
 			upsertAncestorCondition(&policies[i].Status, ancestor, r.ControllerName,
-				overriddenCondition(policies[i].Generation, accepted && routeOverrideExists))
+				overriddenCondition(policies[i].Generation, res.accepted && routeOverrideExists))
 		}
-		if !apiequality.Semantic.DeepEqual(prev, &policies[i].Status) {
-			if err := r.Client.Status().Update(ctx, &policies[i]); err != nil {
-				logger.Error(err, "Failed to update CloudflareOriginPolicy status", "policy", policies[i].Name)
+		if !apiequality.Semantic.DeepEqual(&orig.Status, &policies[i].Status) {
+			if err := r.Client.Status().Patch(ctx, &policies[i], client.MergeFrom(orig)); err != nil {
+				logger.Error(err, "Failed to patch CloudflareOriginPolicy status", "policy", policies[i].Name)
 				if firstErr == nil {
 					firstErr = err
 				}
 			}
 		}
-		if accepted {
+		if res.accepted {
 			addAffectedTargets(affected, policies[i].Namespace, all[i].refs, valid)
 		}
 	}
@@ -179,14 +166,40 @@ func (r *GatewayReconciler) patchOriginPolicyStatuses(ctx context.Context, polic
 }
 
 // applyOriginPolicies merges effective origin config into ingress rules by route
-// identity (namespace/kind/name), independent of rule order.
+// identity (namespace/kind/name) in O(P + R) time.
 func applyOriginPolicies(policies []cfv1alpha1.CloudflareOriginPolicy, gwNS, gwName string, rules []cfclient.BuiltRule) {
+	if len(policies) == 0 {
+		return
+	}
+	byTarget := map[string]*cfv1alpha1.CloudflareOriginPolicy{}
+	for i := range policies {
+		p := &policies[i]
+		for _, ref := range p.Spec.TargetRefs {
+			if string(ref.Group) != gwapiv1.GroupName {
+				continue
+			}
+			key := targetKey(p.Namespace, string(ref.Kind), string(ref.Name))
+			if cur := byTarget[key]; cur == nil || policyOlderThan(p, cur) {
+				byTarget[key] = p
+			}
+		}
+	}
+
+	var gwCfg *cfclient.OriginRequest
+	if p := byTarget[targetKey(gwNS, "Gateway", gwName)]; p != nil {
+		gwCfg = originRequestFromPolicy(p)
+	}
+
 	cache := map[string]*cfclient.OriginRequest{}
 	for i := range rules {
 		key := targetKey(rules[i].RouteNamespace, rules[i].RouteKind, rules[i].RouteName)
 		cfg, ok := cache[key]
 		if !ok {
-			cfg = effectiveOriginRequest(policies, gwNS, gwName, rules[i].RouteNamespace, rules[i].RouteKind, rules[i].RouteName)
+			var routeCfg *cfclient.OriginRequest
+			if p := byTarget[key]; p != nil {
+				routeCfg = originRequestFromPolicy(p)
+			}
+			cfg = cfclient.MergeOriginRequest(routeCfg, gwCfg)
 			cache[key] = cfg
 		}
 		if cfg == nil {

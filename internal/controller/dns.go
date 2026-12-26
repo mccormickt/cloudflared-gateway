@@ -25,6 +25,15 @@ const (
 	cfargotunnelSuffix = ".cfargotunnel.com"
 )
 
+// dnsConflictError reports that one or more desired DNS records collide with
+// records not managed by this Gateway. Ownership conflicts are non-transient
+// and should be retried on a long periodic interval instead of error backoff.
+type dnsConflictError struct {
+	msg string
+}
+
+func (e *dnsConflictError) Error() string { return e.msg }
+
 // ownerComment returns the ownership marker for records created for this Gateway.
 func ownerComment(gw *gwapiv1.Gateway) string {
 	return ownerCommentPrefix + string(gw.UID)
@@ -183,7 +192,9 @@ func (r *GatewayReconciler) reconcileDNS(ctx context.Context, gw *gwapiv1.Gatewa
 		for _, name := range conflicts {
 			logger.Info("DNS record exists and is not managed by this Gateway; leaving it untouched", "hostname", name, "zone", zone.Name)
 			if firstErr == nil {
-				firstErr = fmt.Errorf("DNS record %q in zone %q is not managed by Gateway %s/%s", name, zone.Name, gw.Namespace, gw.Name)
+				firstErr = &dnsConflictError{
+					msg: fmt.Sprintf("DNS record %q in zone %q is not managed by Gateway %s/%s", name, zone.Name, gw.Namespace, gw.Name),
+				}
 			}
 		}
 		if len(desiredByZone[zone.ID]) > 0 {
@@ -209,8 +220,9 @@ func (r *GatewayReconciler) reconcileDNS(ctx context.Context, gw *gwapiv1.Gatewa
 	return activeZones, firstErr
 }
 
-// teardownDNS deletes every DNS record owned by this Gateway across all zones.
-func (r *GatewayReconciler) teardownDNS(ctx context.Context, gw *gwapiv1.Gateway) error {
+// teardownDNS deletes every DNS record owned by this Gateway. When knownZones
+// is non-nil, only those zones are inspected.
+func (r *GatewayReconciler) teardownDNS(ctx context.Context, gw *gwapiv1.Gateway, knownZones map[string]bool) error {
 	if !r.ManageDNS {
 		return nil
 	}
@@ -224,6 +236,9 @@ func (r *GatewayReconciler) teardownDNS(ctx context.Context, gw *gwapiv1.Gateway
 	owner := ownerComment(gw)
 	var firstErr error
 	for _, z := range zones {
+		if knownZones != nil && !knownZones[z.ID] {
+			continue
+		}
 		current, err := r.CloudflareClient.ListDNSRecords(ctx, z.ID)
 		if err != nil {
 			logger.Error(err, "Cleanup: failed to list DNS records", "zone", z.Name)

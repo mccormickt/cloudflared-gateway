@@ -3,12 +3,15 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	cfclient "github.com/mccormickt/cloudflared-gateway/internal/cloudflare"
 
@@ -17,6 +20,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -56,15 +60,27 @@ import (
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-// TunnelName returns the account-scoped Cloudflare tunnel name for a Gateway.
-// Including the namespace prevents Gateways with the same name in different
-// namespaces from colliding on the same Cloudflare tunnel.
+const (
+	maxTunnelNameLen        = 63
+	dnsConflictRequeueAfter = 5 * time.Minute
+)
+
+// TunnelName returns a collision-free, account-scoped Cloudflare tunnel name
+// for a Gateway. An 8-hex-char hash of "<namespace>/<name>" prevents collisions
+// between pairs such as "team-a/prod" and "team/a-prod".
 func TunnelName(gw *gwapiv1.Gateway) string {
 	ns := gw.Namespace
 	if ns == "" {
 		ns = "default"
 	}
-	return fmt.Sprintf("%s-%s", ns, gw.Name)
+	sum := sha256.Sum256([]byte(ns + "/" + gw.Name))
+	suffix := hex.EncodeToString(sum[:4])
+	prefix := fmt.Sprintf("%s-%s", ns, gw.Name)
+	maxPrefix := maxTunnelNameLen - 1 - len(suffix)
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+	}
+	return prefix + "-" + suffix
 }
 
 // tunnelIDFromStatus extracts a previously provisioned tunnel ID from
@@ -78,33 +94,43 @@ func tunnelIDFromStatus(gw *gwapiv1.Gateway) string {
 	return ""
 }
 
-// findTunnel looks up the Cloudflare tunnel by its namespaced name, falling
-// back to gw.Name when gw.Status.Addresses already references that legacy tunnel.
+// findTunnel looks up the Cloudflare tunnel by its collision-free name, falling
+// back to legacy names ("<ns>-<name>" and "<name>") only when gw.Status.Addresses
+// already references that exact tunnel ID.
 func (r *GatewayReconciler) findTunnel(ctx context.Context, gw *gwapiv1.Gateway) (cfclient.Tunnel, error) {
 	tunnelName := TunnelName(gw)
 	tunnel, err := r.CloudflareClient.GetTunnelByName(ctx, tunnelName)
 	if err == nil || !errors.Is(err, cfclient.ErrTunnelNotFound) {
 		return tunnel, err
 	}
-	if statusID := tunnelIDFromStatus(gw); statusID != "" && gw.Name != tunnelName {
-		legacy, legacyErr := r.CloudflareClient.GetTunnelByName(ctx, gw.Name)
-		if legacyErr == nil && legacy.ID == statusID {
-			return legacy, nil
+	if statusID := tunnelIDFromStatus(gw); statusID != "" {
+		ns := gw.Namespace
+		if ns == "" {
+			ns = "default"
 		}
-		if legacyErr != nil && !errors.Is(legacyErr, cfclient.ErrTunnelNotFound) {
-			return cfclient.Tunnel{}, legacyErr
+		for _, legacyName := range []string{fmt.Sprintf("%s-%s", ns, gw.Name), gw.Name} {
+			if legacyName == tunnelName {
+				continue
+			}
+			legacy, legacyErr := r.CloudflareClient.GetTunnelByName(ctx, legacyName)
+			if legacyErr == nil && legacy.ID == statusID {
+				return legacy, nil
+			}
+			if legacyErr != nil && !errors.Is(legacyErr, cfclient.ErrTunnelNotFound) {
+				return cfclient.Tunnel{}, legacyErr
+			}
 		}
 	}
 	return cfclient.Tunnel{}, cfclient.ErrTunnelNotFound
 }
 
-func (r *GatewayReconciler) getPushedState(uid types.UID) *gatewayPushedState {
+func (r *GatewayReconciler) getPushedState(key types.NamespacedName) *gatewayPushedState {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	if r.pushed == nil {
 		return nil
 	}
-	s := r.pushed[uid]
+	s := r.pushed[key]
 	if s == nil {
 		return nil
 	}
@@ -117,19 +143,19 @@ func (r *GatewayReconciler) getPushedState(uid types.UID) *gatewayPushedState {
 	return &cp
 }
 
-func (r *GatewayReconciler) setPushedState(uid types.UID, s *gatewayPushedState) {
+func (r *GatewayReconciler) setPushedState(key types.NamespacedName, s *gatewayPushedState) {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	if r.pushed == nil {
-		r.pushed = map[types.UID]*gatewayPushedState{}
+		r.pushed = map[types.NamespacedName]*gatewayPushedState{}
 	}
-	r.pushed[uid] = s
+	r.pushed[key] = s
 }
 
-func (r *GatewayReconciler) clearPushedState(uid types.UID) {
+func (r *GatewayReconciler) clearPushedState(key types.NamespacedName) {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
-	delete(r.pushed, uid)
+	delete(r.pushed, key)
 }
 
 // Reconcile brings the Cloudflare tunnel, cloudflared Deployment, DNS records,
@@ -143,24 +169,14 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req reconcile.Request
 	var gw gwapiv1.Gateway
 	if err := r.Client.Get(ctx, req.NamespacedName, &gw); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.clearPushedState(req.NamespacedName)
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
 	}
 
-	// 2. Validate GatewayClass before adding a finalizer so other controllers' Gateways are untouched.
-	var gc gwapiv1.GatewayClass
-	if err := r.Client.Get(ctx, types.NamespacedName{Name: string(gw.Spec.GatewayClassName)}, &gc); err != nil {
-		if apierrors.IsNotFound(err) {
-			return reconcile.Result{}, nil
-		}
-		return reconcile.Result{}, err
-	}
-	if gc.Spec.ControllerName != r.ControllerName {
-		return reconcile.Result{}, nil
-	}
-
-	// 3. Finalizer handling
+	// 2. Finalizer deletion cleanup runs before GatewayClass lookup so deleting a
+	// GatewayClass first never strands owned Gateways in Terminating.
 	if !gw.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(&gw, finalizerName) {
 			if err := r.cleanup(ctx, &gw); err != nil {
@@ -173,6 +189,19 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req reconcile.Request
 				return reconcile.Result{}, fmt.Errorf("removing finalizer: %w", err)
 			}
 		}
+		r.clearPushedState(req.NamespacedName)
+		return reconcile.Result{}, nil
+	}
+
+	// 3. Validate GatewayClass before adding a finalizer so other controllers' Gateways are untouched.
+	var gc gwapiv1.GatewayClass
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: string(gw.Spec.GatewayClassName)}, &gc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return reconcile.Result{}, nil
+		}
+		return reconcile.Result{}, err
+	}
+	if gc.Spec.ControllerName != r.ControllerName {
 		return reconcile.Result{}, nil
 	}
 
@@ -185,18 +214,15 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req reconcile.Request
 	}
 
 	// 4. Apply
-	if err := r.apply(ctx, &gw, &gc); err != nil {
-		return reconcile.Result{}, err
-	}
-
-	return reconcile.Result{}, nil
+	return r.apply(ctx, &gw, &gc)
 }
 
-func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *gwapiv1.GatewayClass) error {
+func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *gwapiv1.GatewayClass) (reconcile.Result, error) {
 	logger := log.FromContext(ctx)
+	gwKeyNN := client.ObjectKeyFromObject(gw)
 
 	if gw.UID == "" {
-		return reconcile.TerminalError(errors.New("Gateway has no UID"))
+		return reconcile.Result{}, reconcile.TerminalError(errors.New("Gateway has no UID"))
 	}
 
 	// Resolve any CloudflareTunnelConfig referenced from the GatewayClass or Gateway infrastructure.
@@ -206,17 +232,17 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 		gcReason, gcMessage = "InvalidParameters", classParamsMsg
 	}
 	if err := PatchGatewayClassStatus(ctx, r.Client, gc, classParamsOK, gcReason, gcMessage); err != nil {
-		logger.Error(err, "Failed to update GatewayClass status")
-		return err
+		logger.Error(err, "Failed to patch GatewayClass status")
+		return reconcile.Result{}, err
 	}
 
 	// Ensure tunnel secret
-	secret, regenerated, err := EnsureTunnelSecret(ctx, r.Client, r.apiReader(), gw)
+	secretObj, secret, regenerated, err := EnsureTunnelSecret(ctx, r.Client, r.apiReader(), gw)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
 
-	prevState := r.getPushedState(gw.UID)
+	prevState := r.getPushedState(gwKeyNN)
 	tunnelName := TunnelName(gw)
 	var tunnel cfclient.Tunnel
 
@@ -226,14 +252,14 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 		var tunnelFound bool
 		tunnel, err = r.findTunnel(ctx, gw)
 		if err != nil && !errors.Is(err, cfclient.ErrTunnelNotFound) {
-			return err
+			return reconcile.Result{}, err
 		}
 		tunnelFound = err == nil
 
 		if tunnelFound && regenerated {
 			logger.Info("Secret regenerated, recreating tunnel", "tunnel_id", tunnel.ID)
 			if err := r.CloudflareClient.DeleteTunnel(ctx, tunnel.ID); err != nil {
-				return err
+				return reconcile.Result{}, err
 			}
 			tunnelFound = false
 		}
@@ -241,25 +267,24 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 		if !tunnelFound {
 			created, err := r.CloudflareClient.CreateTunnel(ctx, tunnelName, secret)
 			if err != nil {
-				return err
+				return reconcile.Result{}, err
 			}
 			tunnel = created
 			logger.Info("Created tunnel", "tunnel_id", tunnel.ID)
 		}
 	}
 
-	// Build and store tunnel token (no-op when unchanged)
+	// Build and store tunnel token directly onto the fresh Secret returned by EnsureTunnelSecret.
 	token := cfclient.BuildTunnelToken(r.CloudflareClient.AccountID(), tunnel.ID, secret)
-	secretName := TunnelSecretName(gw.Name)
-	if err := StoreTunnelToken(ctx, r.Client, gw.Namespace, secretName, token); err != nil {
-		return err
+	if err := StoreTunnelToken(ctx, r.Client, secretObj, token); err != nil {
+		return reconcile.Result{}, err
 	}
 
 	// Apply cloudflared deployment (no-op when owned fields are unchanged)
-	deployment := BuildCloudflaredDeployment(gw, secretName, tunnelConfig)
+	deployment := BuildCloudflaredDeployment(gw, secretObj.Name, tunnelConfig)
 	setDeploymentTokenHash(deployment, token)
 	if err := r.applyDeployment(ctx, gw, deployment); err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
 
 	// Collect attached, rejected, and detached routes and accurate per-listener counts.
@@ -267,19 +292,19 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 
 	httpCol, err := r.collectHTTPRoutes(ctx, gw, listenerCountsMap)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
 	grpcCol, err := r.collectGRPCRoutes(ctx, gw, listenerCountsMap)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
 	tlsCol, err := r.collectTLSRoutes(ctx, gw, listenerCountsMap)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
 	tcpCol, err := r.collectTCPRoutes(ctx, gw, listenerCountsMap)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
 
 	httpRoutes := httpCol.routes
@@ -292,25 +317,30 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 	namespaces := policyNamespaces(gw, httpRoutes, grpcRoutes, tlsRoutes, tcpRoutes)
 	accessPolicies, err := r.listAccessPolicies(ctx, gw, namespaces)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
 	originPolicies, err := r.listOriginPolicies(ctx, gw, namespaces)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
+
+	validAccessTargets := validAccessPolicyTargets(gw, httpRoutes, grpcRoutes)
+	validOriginTargets := validPolicyTargets(gw, httpRoutes, grpcRoutes, tlsRoutes, tcpRoutes)
+	activeAccessPolicies := acceptedAccessPolicies(accessPolicies, validAccessTargets)
+	activeOriginPolicies := acceptedOriginPolicies(originPolicies, validOriginTargets)
 
 	backendTargets := collectBackendTargets(httpRoutes, grpcRoutes, tlsRoutes, tcpRoutes)
 
 	svcCol, err := r.collectServiceBackends(ctx, backendTargets)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
 
 	var xbCol *xbBackends
 	if r.ExperimentalBackends {
 		xbCol, err = r.collectReferencedXBackends(ctx, backendTargets)
 		if err != nil {
-			return err
+			return reconcile.Result{}, err
 		}
 	}
 	resolve := r.backendResolver(xbCol, svcCol)
@@ -319,33 +349,30 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 	// so the original route Specs are never mutated in memory.
 	l7 := cfclient.BuildIngressRules(httpCol.withEffectiveHostnames(), resolve)
 	l7 = append(l7, cfclient.BuildGRPCIngressRules(grpcCol.withEffectiveHostnames(), resolve)...)
-	l7 = applyAccessPolicies(accessPolicies, l7, gw)
-	applyOriginPolicies(originPolicies, gw.Namespace, gw.Name, l7)
+	l7 = applyAccessPolicies(activeAccessPolicies, l7, gw)
+	applyOriginPolicies(activeOriginPolicies, gw.Namespace, gw.Name, l7)
 	cfclient.SortByPrecedence(l7)
 
 	tlsRules := cfclient.BuildTLSIngressRules(tlsCol.withEffectiveHostnames(), resolve)
 	tlsRules, err = r.applyBackendTLSPolicies(ctx, tlsRules, tlsRoutes)
 	if err != nil {
-		return err
+		return reconcile.Result{}, err
 	}
-	applyOriginPolicies(originPolicies, gw.Namespace, gw.Name, tlsRules)
+	applyOriginPolicies(activeOriginPolicies, gw.Namespace, gw.Name, tlsRules)
+	cfclient.SortByPrecedence(tlsRules)
 
 	tcpRules := cfclient.BuildTCPIngressRules(tcpRoutes, resolve)
-	applyOriginPolicies(originPolicies, gw.Namespace, gw.Name, tcpRules)
-
-	ingress := make([]cfclient.IngressRule, 0, len(l7)+len(tlsRules)+len(tcpRules)+1)
-	ingress = append(ingress, cfclient.ToIngressRules(l7)...)
-	ingress = append(ingress, cfclient.ToIngressRules(tlsRules)...)
-	ingress = append(ingress, cfclient.ToIngressRules(tcpRules)...)
-	ingress = append(ingress, cfclient.IngressRule{Service: "http_status:404"})
+	applyOriginPolicies(activeOriginPolicies, gw.Namespace, gw.Name, tcpRules)
+	cfclient.SortByPrecedence(tcpRules)
 
 	unsupportedRoutes := collectUnsupportedMatchRoutes(l7)
+	ingress := finalizeIngressRules(l7, tlsRules, tcpRules)
 
 	// Push tunnel config only when tunnel ID or ingress rules changed.
 	if prevState == nil || prevState.tunnelID != tunnel.ID || !reflect.DeepEqual(prevState.ingress, ingress) {
 		if err := r.CloudflareClient.UpdateTunnelConfiguration(ctx, tunnel.ID, ingress); err != nil {
-			r.clearPushedState(gw.UID)
-			return err
+			r.clearPushedState(gwKeyNN)
+			return reconcile.Result{}, err
 		}
 		logger.Info("Pushed tunnel config", "rules", len(ingress))
 	}
@@ -367,7 +394,7 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 		}
 	}
 
-	r.setPushedState(gw.UID, &gatewayPushedState{
+	r.setPushedState(gwKeyNN, &gatewayPushedState{
 		tunnelID:     tunnel.ID,
 		tunnelSecret: bytes.Clone(secret),
 		ingress:      ingress,
@@ -379,8 +406,6 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 
 	// Patch policy ancestor status first so we know which targets are affected.
 	var statusErr error
-	validAccessTargets := validAccessPolicyTargets(gw, httpRoutes, grpcRoutes)
-	validOriginTargets := validPolicyTargets(gw, httpRoutes, grpcRoutes, tlsRoutes, tcpRoutes)
 	accessAffected, err := r.patchAccessPolicyStatuses(ctx, accessPolicies, gw, validAccessTargets)
 	if err != nil {
 		statusErr = err
@@ -543,13 +568,45 @@ func (r *GatewayReconciler) apply(ctx context.Context, gw *gwapiv1.Gateway, gc *
 	}
 
 	if statusErr != nil {
-		return statusErr
+		return reconcile.Result{}, statusErr
 	}
 	if dnsErr != nil {
-		return dnsErr
+		var conflictErr *dnsConflictError
+		if errors.As(dnsErr, &conflictErr) {
+			return reconcile.Result{RequeueAfter: dnsConflictRequeueAfter}, nil
+		}
+		return reconcile.Result{}, dnsErr
 	}
 
-	return nil
+	return reconcile.Result{}, nil
+}
+
+// finalizeIngressRules orders specific rules ahead of catch-all rules and
+// ensures Cloudflare receives at most one catch-all rule as the final entry.
+func finalizeIngressRules(l7, tlsRules, tcpRules []cfclient.BuiltRule) []cfclient.IngressRule {
+	var specific []cfclient.IngressRule
+	var catchAll *cfclient.IngressRule
+	collect := func(rules []cfclient.IngressRule) {
+		for i := range rules {
+			r := rules[i]
+			if r.Hostname == "" && r.Path == "" {
+				if catchAll == nil {
+					cp := r
+					catchAll = &cp
+				}
+				continue
+			}
+			specific = append(specific, r)
+		}
+	}
+	collect(cfclient.ToIngressRules(l7))
+	collect(cfclient.ToIngressRules(tlsRules))
+	collect(cfclient.ToIngressRules(tcpRules))
+
+	if catchAll != nil {
+		return append(specific, *catchAll)
+	}
+	return append(specific, cfclient.IngressRule{Service: "http_status:404"})
 }
 
 // cleanup tears down the cloudflared Deployment and Secret first so active
@@ -619,7 +676,11 @@ func (r *GatewayReconciler) cleanup(ctx context.Context, gw *gwapiv1.Gateway) er
 		}
 	}
 
-	if err := r.teardownDNS(ctx, gw); err != nil {
+	var knownZones map[string]bool
+	if prev := r.getPushedState(client.ObjectKeyFromObject(gw)); prev != nil {
+		knownZones = prev.dnsZones
+	}
+	if err := r.teardownDNS(ctx, gw, knownZones); err != nil {
 		logger.Error(err, "Cleanup: failed to delete DNS records")
 		recordErr(err)
 	}
@@ -629,7 +690,7 @@ func (r *GatewayReconciler) cleanup(ctx context.Context, gw *gwapiv1.Gateway) er
 		logger.Error(err, "Cleanup: failed to prune XBackend ancestor status")
 	}
 
-	r.clearPushedState(gw.UID)
+	r.clearPushedState(client.ObjectKeyFromObject(gw))
 	return firstErr
 }
 
@@ -661,8 +722,14 @@ func (r *GatewayReconciler) applyDeployment(ctx context.Context, gw *gwapiv1.Gat
 		}
 	}
 
-	if deploymentMatchesDesired(&existing, desired) {
+	if deploymentMatchesDesired(gw, &existing, desired) {
 		return nil
+	}
+
+	if !metav1.IsControlledBy(&existing, gw) {
+		if err := controllerutil.SetControllerReference(gw, &existing, r.Client.Scheme()); err != nil {
+			return fmt.Errorf("setting controller reference on adopted deployment: %w", err)
+		}
 	}
 
 	if existing.Labels == nil {
@@ -706,7 +773,10 @@ func (r *GatewayReconciler) applyDeployment(ctx context.Context, gw *gwapiv1.Gat
 	return r.Client.Update(ctx, &existing)
 }
 
-func deploymentMatchesDesired(existing, desired *appsv1.Deployment) bool {
+func deploymentMatchesDesired(gw *gwapiv1.Gateway, existing, desired *appsv1.Deployment) bool {
+	if !metav1.IsControlledBy(existing, gw) {
+		return false
+	}
 	if !mapContainsAll(existing.Labels, desired.Labels) {
 		return false
 	}
@@ -841,7 +911,7 @@ func (r *GatewayReconciler) collectHTTPRoutes(ctx context.Context, gw *gwapiv1.G
 		}
 		seen[key] = true
 		if !routeReferencesGateway(route.Spec.ParentRefs, gw, route.Namespace) {
-			if findParentStatusIndex(route.Status.Parents, gw.Name, gw.Namespace, r.ControllerName) >= 0 {
+			if findParentStatusIndex(route.Status.Parents, route.Namespace, gw.Name, gw.Namespace, r.ControllerName) >= 0 {
 				col.detached = append(col.detached, route)
 			}
 			return nil
@@ -891,7 +961,7 @@ func (r *GatewayReconciler) collectGRPCRoutes(ctx context.Context, gw *gwapiv1.G
 		}
 		seen[key] = true
 		if !routeReferencesGateway(route.Spec.ParentRefs, gw, route.Namespace) {
-			if findParentStatusIndex(route.Status.Parents, gw.Name, gw.Namespace, r.ControllerName) >= 0 {
+			if findParentStatusIndex(route.Status.Parents, route.Namespace, gw.Name, gw.Namespace, r.ControllerName) >= 0 {
 				col.detached = append(col.detached, route)
 			}
 			return nil
@@ -941,7 +1011,7 @@ func (r *GatewayReconciler) collectTLSRoutes(ctx context.Context, gw *gwapiv1.Ga
 		}
 		seen[key] = true
 		if !routeReferencesGateway(route.Spec.ParentRefs, gw, route.Namespace) {
-			if findParentStatusIndex(route.Status.Parents, gw.Name, gw.Namespace, r.ControllerName) >= 0 {
+			if findParentStatusIndex(route.Status.Parents, route.Namespace, gw.Name, gw.Namespace, r.ControllerName) >= 0 {
 				col.detached = append(col.detached, route)
 			}
 			return nil
@@ -991,7 +1061,7 @@ func (r *GatewayReconciler) collectTCPRoutes(ctx context.Context, gw *gwapiv1.Ga
 		}
 		seen[key] = true
 		if !routeReferencesGateway(route.Spec.ParentRefs, gw, route.Namespace) {
-			if findParentStatusIndex(route.Status.Parents, gw.Name, gw.Namespace, r.ControllerName) >= 0 {
+			if findParentStatusIndex(route.Status.Parents, route.Namespace, gw.Name, gw.Namespace, r.ControllerName) >= 0 {
 				col.detached = append(col.detached, route)
 			}
 			return nil

@@ -7,6 +7,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 	apisxv1alpha1 "sigs.k8s.io/gateway-api/apisx/v1alpha1"
 )
@@ -16,7 +18,7 @@ const maxXBackendAncestors = 16
 
 // patchXBackendStatuses reconciles the GEP-713 ancestor status on XBackends for
 // this Gateway. XBackends this Gateway serves get an Accepted ancestor condition;
-// every other XBackend has this Gateway's ancestor entry pruned.
+// previously served XBackends have this Gateway's ancestor entry pruned.
 func (r *GatewayReconciler) patchXBackendStatuses(ctx context.Context, gw *gwapiv1.Gateway, col *xbBackends) error {
 	if col == nil {
 		return nil
@@ -24,14 +26,15 @@ func (r *GatewayReconciler) patchXBackendStatuses(ctx context.Context, gw *gwapi
 	ancestor := gatewayAncestorRef(gw)
 	cn := r.ControllerName
 
-	var list apisxv1alpha1.XBackendList
-	if err := r.Client.List(ctx, &list); err != nil {
+	candidates, err := r.candidateXBackends(ctx, gw, col)
+	if err != nil {
 		return err
 	}
 
 	var firstErr error
-	for i := range list.Items {
-		xb := &list.Items[i]
+	for i := range candidates {
+		xb := candidates[i]
+		orig := xb.DeepCopy()
 		managed := col.fetched[xbKey{xb.Namespace, xb.Name}] != nil
 
 		var changed bool
@@ -43,7 +46,7 @@ func (r *GatewayReconciler) patchXBackendStatuses(ctx context.Context, gw *gwapi
 		}
 
 		if changed {
-			if err := r.Client.Status().Update(ctx, xb); err != nil && firstErr == nil {
+			if err := r.Client.Status().Patch(ctx, xb, client.MergeFrom(orig)); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -51,8 +54,44 @@ func (r *GatewayReconciler) patchXBackendStatuses(ctx context.Context, gw *gwapi
 	return firstErr
 }
 
+func (r *GatewayReconciler) candidateXBackends(ctx context.Context, gw *gwapiv1.Gateway, col *xbBackends) ([]*apisxv1alpha1.XBackend, error) {
+	if !r.indexed {
+		var list apisxv1alpha1.XBackendList
+		if err := r.Client.List(ctx, &list); err != nil {
+			return nil, err
+		}
+		out := make([]*apisxv1alpha1.XBackend, len(list.Items))
+		for i := range list.Items {
+			out[i] = &list.Items[i]
+		}
+		return out, nil
+	}
+
+	seen := map[xbKey]bool{}
+	var out []*apisxv1alpha1.XBackend
+	for k, xb := range col.fetched {
+		seen[k] = true
+		out = append(out, xb.DeepCopy())
+	}
+
+	var staleList apisxv1alpha1.XBackendList
+	if err := r.Client.List(ctx, &staleList, &client.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector(xBackendAncestorGatewayIndex, gw.Namespace+"/"+gw.Name),
+	}); err != nil {
+		return nil, err
+	}
+	for i := range staleList.Items {
+		k := xbKey{staleList.Items[i].Namespace, staleList.Items[i].Name}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, &staleList.Items[i])
+		}
+	}
+	return out, nil
+}
+
 // pruneXBackendAncestorStatus removes this Gateway's ancestor entry from every
-// XBackend on Gateway deletion.
+// XBackend carrying it on Gateway deletion.
 func (r *GatewayReconciler) pruneXBackendAncestorStatus(ctx context.Context, gw *gwapiv1.Gateway) error {
 	if !r.ExperimentalBackends {
 		return nil
@@ -61,7 +100,13 @@ func (r *GatewayReconciler) pruneXBackendAncestorStatus(ctx context.Context, gw 
 	cn := r.ControllerName
 
 	var list apisxv1alpha1.XBackendList
-	if err := r.Client.List(ctx, &list); err != nil {
+	var listOpts []client.ListOption
+	if r.indexed {
+		listOpts = append(listOpts, &client.ListOptions{
+			FieldSelector: fields.OneTermEqualSelector(xBackendAncestorGatewayIndex, gw.Namespace+"/"+gw.Name),
+		})
+	}
+	if err := r.Client.List(ctx, &list, listOpts...); err != nil {
 		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
 			return nil
 		}
@@ -71,10 +116,11 @@ func (r *GatewayReconciler) pruneXBackendAncestorStatus(ctx context.Context, gw 
 	var firstErr error
 	for i := range list.Items {
 		xb := &list.Items[i]
+		orig := xb.DeepCopy()
 		if !removeXBackendAncestor(&xb.Status, ancestor, cn) {
 			continue
 		}
-		if err := r.Client.Status().Update(ctx, xb); err != nil && firstErr == nil {
+		if err := r.Client.Status().Patch(ctx, xb, client.MergeFrom(orig)); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

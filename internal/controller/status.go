@@ -14,7 +14,7 @@ import (
 // PatchGatewayClassStatus sets the Accepted condition on a GatewayClass and
 // skips the API write when the status is unchanged.
 func PatchGatewayClassStatus(ctx context.Context, c client.Client, gc *gwapiv1.GatewayClass, accepted bool, reason, message string) error {
-	prev := gc.Status.DeepCopy()
+	orig := gc.DeepCopy()
 
 	status := metav1.ConditionTrue
 	if !accepted {
@@ -28,10 +28,10 @@ func PatchGatewayClassStatus(ctx context.Context, c client.Client, gc *gwapiv1.G
 		Message:            message,
 	})
 
-	if apiequality.Semantic.DeepEqual(prev, &gc.Status) {
+	if apiequality.Semantic.DeepEqual(&orig.Status, &gc.Status) {
 		return nil
 	}
-	return c.Status().Update(ctx, gc)
+	return c.Status().Patch(ctx, gc, client.MergeFrom(orig))
 }
 
 // ListenerRouteCount tracks the number of attached routes per listener.
@@ -45,7 +45,7 @@ type ListenerRouteCount struct {
 // conditions, and listener statuses on gw, skipping the API write when the
 // status is unchanged.
 func PatchGatewayStatus(ctx context.Context, c client.Client, gw *gwapiv1.Gateway, tunnelID string, listenerCounts []ListenerRouteCount, accessAffected, originAffected bool, dnsErr error) error {
-	prev := gw.Status.DeepCopy()
+	orig := gw.DeepCopy()
 
 	setGatewayPolicyAffected(gw, accessAffected, originAffected)
 
@@ -136,10 +136,10 @@ func PatchGatewayStatus(ctx context.Context, c client.Client, gw *gwapiv1.Gatewa
 		})
 	}
 
-	if apiequality.Semantic.DeepEqual(prev, &gw.Status) {
+	if apiequality.Semantic.DeepEqual(&orig.Status, &gw.Status) {
 		return nil
 	}
-	return c.Status().Update(ctx, gw)
+	return c.Status().Patch(ctx, gw, client.MergeFrom(orig))
 }
 
 // ResolvedRefsResult is a route's computed ResolvedRefs outcome.
@@ -190,14 +190,15 @@ type routeStatusParams struct {
 }
 
 // patchRouteStatus updates the RouteParentStatus entry for a Gateway on any
-// route object and skips the API write when the parent statuses are unchanged.
+// route object using Status().Patch and skips the API write when unchanged.
 func patchRouteStatus(ctx context.Context, c client.Client, route client.Object, parents *[]gwapiv1.RouteParentStatus, p routeStatusParams) error {
+	orig := route.DeepCopyObject().(client.Object)
 	prev := make([]gwapiv1.RouteParentStatus, len(*parents))
 	for i := range *parents {
 		prev[i] = *(*parents)[i].DeepCopy()
 	}
 
-	existingIdx := findParentStatusIndex(*parents, p.gwName, p.gwNS, p.controllerName)
+	existingIdx := findParentStatusIndex(*parents, route.GetNamespace(), p.gwName, p.gwNS, p.controllerName)
 	var existingConds []metav1.Condition
 	if existingIdx >= 0 {
 		existingConds = (*parents)[existingIdx].Conditions
@@ -296,25 +297,28 @@ func patchRouteStatus(ctx context.Context, c client.Client, route client.Object,
 	if apiequality.Semantic.DeepEqual(prev, *parents) {
 		return nil
 	}
-	return c.Status().Update(ctx, route)
+	return c.Status().Patch(ctx, route, client.MergeFrom(orig))
 }
 
 // pruneRouteParentStatus removes this Gateway's RouteParentStatus entry from a
 // route that no longer references the Gateway.
 func pruneRouteParentStatus(ctx context.Context, c client.Client, route client.Object, parents *[]gwapiv1.RouteParentStatus, gwName, gwNS string, controllerName gwapiv1.GatewayController) error {
-	idx := findParentStatusIndex(*parents, gwName, gwNS, controllerName)
+	idx := findParentStatusIndex(*parents, route.GetNamespace(), gwName, gwNS, controllerName)
 	if idx < 0 {
 		return nil
 	}
+	orig := route.DeepCopyObject().(client.Object)
 	*parents = append((*parents)[:idx], (*parents)[idx+1:]...)
-	return c.Status().Update(ctx, route)
+	return c.Status().Patch(ctx, route, client.MergeFrom(orig))
 }
 
-func findParentStatusIndex(statuses []gwapiv1.RouteParentStatus, gwName, gwNS string, controllerName gwapiv1.GatewayController) int {
+func findParentStatusIndex(statuses []gwapiv1.RouteParentStatus, routeNS, gwName, gwNS string, controllerName gwapiv1.GatewayController) int {
 	for i, s := range statuses {
-		if string(s.ParentRef.Name) == gwName &&
-			s.ParentRef.Namespace != nil && string(*s.ParentRef.Namespace) == gwNS &&
-			s.ControllerName == controllerName {
+		ns := routeNS
+		if s.ParentRef.Namespace != nil {
+			ns = string(*s.ParentRef.Namespace)
+		}
+		if string(s.ParentRef.Name) == gwName && ns == gwNS && s.ControllerName == controllerName {
 			return i
 		}
 	}

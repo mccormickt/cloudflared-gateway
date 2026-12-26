@@ -28,13 +28,14 @@ import (
 )
 
 const (
-	ControllerName             = "jan0ski.net/cloudflared-gateway"
-	classGatewayIndex          = "classGatewayIndex"
-	routeParentGatewayIndex    = "routeParentGatewayIndex"
-	routeStatusParentIndex     = "routeStatusParentIndex"
-	routeBackendServiceIndex   = "routeBackendServiceIndex"
-	policyAncestorGatewayIndex = "policyAncestorGatewayIndex"
-	finalizerName              = "cloudflared-gateway.jan0ski.net/cleanup"
+	ControllerName               = "jan0ski.net/cloudflared-gateway"
+	classGatewayIndex            = "classGatewayIndex"
+	routeParentGatewayIndex      = "routeParentGatewayIndex"
+	routeStatusParentIndex       = "routeStatusParentIndex"
+	routeBackendServiceIndex     = "routeBackendServiceIndex"
+	policyAncestorGatewayIndex   = "policyAncestorGatewayIndex"
+	xBackendAncestorGatewayIndex = "xBackendAncestorGatewayIndex"
+	finalizerName                = "cloudflared-gateway.jan0ski.net/cleanup"
 
 	// ManagedByLabelKey and ManagedByLabelValue identify Secrets and Deployments
 	// owned by this controller so the informer cache can scope watches to managed
@@ -96,7 +97,7 @@ type GatewayReconciler struct {
 
 	indexed bool
 	stateMu sync.Mutex
-	pushed  map[types.UID]*gatewayPushedState
+	pushed  map[types.NamespacedName]*gatewayPushedState
 }
 
 var _ reconcile.Reconciler = &GatewayReconciler{}
@@ -113,7 +114,7 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.Client = mgr.GetClient()
 	r.APIReader = mgr.GetAPIReader()
 
-	if err := setupFieldIndexers(context.Background(), mgr.GetFieldIndexer()); err != nil {
+	if err := setupFieldIndexers(context.Background(), mgr.GetFieldIndexer(), r.ExperimentalBackends); err != nil {
 		return err
 	}
 	r.indexed = true
@@ -189,8 +190,9 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // setupFieldIndexers registers cache field indexes for GatewayClass → Gateway,
-// Route → parent Gateway, and Route → backend Service lookups.
-func setupFieldIndexers(ctx context.Context, indexer client.FieldIndexer) error {
+// Route → parent Gateway, Route → backend Service, Policy → ancestor Gateway,
+// and (when enabled) XBackend → ancestor Gateway lookups.
+func setupFieldIndexers(ctx context.Context, indexer client.FieldIndexer, enableXBackend bool) error {
 	if err := indexer.IndexField(ctx, &gwapiv1.Gateway{}, classGatewayIndex, func(rawObj client.Object) []string {
 		gw := rawObj.(*gwapiv1.Gateway)
 		return []string{string(gw.Spec.GatewayClassName)}
@@ -225,7 +227,33 @@ func setupFieldIndexers(ctx context.Context, indexer client.FieldIndexer) error 
 			return fmt.Errorf("creating %T ancestor Gateway indexer: %w", pt, err)
 		}
 	}
+	if enableXBackend {
+		if err := indexer.IndexField(ctx, &apisxv1alpha1.XBackend{}, xBackendAncestorGatewayIndex, indexXBackendAncestorGateways); err != nil {
+			return fmt.Errorf("creating XBackend ancestor Gateway indexer: %w", err)
+		}
+	}
 	return nil
+}
+
+func indexXBackendAncestorGateways(obj client.Object) []string {
+	xb, ok := obj.(*apisxv1alpha1.XBackend)
+	if !ok {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range xb.Status.Ancestors {
+		ns := derefNamespace(a.AncestorRef.Namespace)
+		if ns == "" {
+			ns = xb.Namespace
+		}
+		key := ns + "/" + string(a.AncestorRef.Name)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	return out
 }
 
 func indexPolicyAncestorGateways(obj client.Object) []string {

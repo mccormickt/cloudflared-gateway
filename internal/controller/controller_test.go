@@ -390,7 +390,7 @@ func TestReconcile_ExistingTunnelUpdatesConfig(t *testing.T) {
 		WithObjects(gw, gc).
 		WithStatusSubresource(gw, gc, &cfv1alpha1.CloudflareAccessPolicy{}).
 		Build()
-	mock := newMockClient().withExistingTunnel("existing-id", "default-test-gw")
+	mock := newMockClient().withExistingTunnel("existing-id", TunnelName(gw))
 
 	r := &GatewayReconciler{
 		Client:           c,
@@ -494,7 +494,7 @@ func TestCleanup_BestEffort(t *testing.T) {
 	gw := makeGateway("test-gw", "default")
 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw).Build()
-	mock := newMockClient().withExistingTunnel("tunnel-id", "default-test-gw")
+	mock := newMockClient().withExistingTunnel("tunnel-id", TunnelName(gw))
 
 	r := &GatewayReconciler{
 		Client:           c,
@@ -1055,7 +1055,7 @@ func TestCleanup_FailureContinuation(t *testing.T) {
 	}
 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, deploy, secret).Build()
-	mock := newMockClient().withExistingTunnel("tunnel-id", "default-test-gw")
+	mock := newMockClient().withExistingTunnel("tunnel-id", TunnelName(gw))
 	mock.deleteErr = fmt.Errorf("tunnel delete API error")
 
 	r := &GatewayReconciler{
@@ -1724,5 +1724,110 @@ func TestApplyDeployment_PreservesPodTemplateAnnotationsAndTokenHash(t *testing.
 	}
 	if got.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] != "2026-01-01T00:00:00Z" {
 		t.Errorf("expected restartedAt pod annotation preserved, got %v", got.Spec.Template.Annotations)
+	}
+}
+
+func TestTunnelName_NoCrossNamespaceCollision(t *testing.T) {
+	gw1 := makeGateway("prod", "team-a")
+	gw2 := makeGateway("a-prod", "team")
+	if TunnelName(gw1) == TunnelName(gw2) {
+		t.Fatalf("TunnelName collided: %q == %q", TunnelName(gw1), TunnelName(gw2))
+	}
+	longGW := makeGateway("very-long-gateway-name-that-exceeds-sixty-three-characters-total", "very-long-namespace-name")
+	if n := TunnelName(longGW); len(n) > maxTunnelNameLen {
+		t.Errorf("TunnelName length = %d, want <= %d (%q)", len(n), maxTunnelNameLen, n)
+	}
+}
+
+func TestReconcile_GatewayClassDeletedBeforeGateway(t *testing.T) {
+	scheme := testScheme()
+	gw := makeGateway("test-gw", "default")
+	now := metav1.Now()
+	gw.DeletionTimestamp = &now
+	gw.Finalizers = []string{finalizerName}
+
+	// GatewayClass is already deleted (absent from client).
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw).Build()
+	mock := newMockClient().withExistingTunnel("tunnel-id", TunnelName(gw))
+	r := &GatewayReconciler{
+		Client:           c,
+		CloudflareClient: mock,
+		ControllerName:   gwapiv1.GatewayController(ControllerName),
+	}
+
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{Name: gw.Name, Namespace: gw.Namespace}); err != nil {
+		t.Fatalf("reconcile failed when GatewayClass is missing: %v", err)
+	}
+
+	var got gwapiv1.Gateway
+	err := c.Get(context.Background(), client.ObjectKeyFromObject(gw), &got)
+	if err == nil && len(got.Finalizers) != 0 {
+		t.Fatalf("expected finalizer removed, got %v", got.Finalizers)
+	}
+}
+
+func TestFinalizeIngressRules_SingleFinalCatchAll(t *testing.T) {
+	l7 := []cfclient.BuiltRule{
+		{IngressRule: cfclient.IngressRule{Hostname: "a.example.com", Service: "http://a.default:80"}},
+		{IngressRule: cfclient.IngressRule{Hostname: "bad.example.com", Service: "http://bad.default:80"}, InvalidRegex: true},
+	}
+	tcp := []cfclient.BuiltRule{
+		{IngressRule: cfclient.IngressRule{Service: "tcp://db.default:5432"}},
+	}
+	got := finalizeIngressRules(l7, nil, tcp)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 rules (1 specific + 1 catch-all), got %+v", got)
+	}
+	if got[0].Hostname != "a.example.com" || got[1].Service != "tcp://db.default:5432" {
+		t.Fatalf("unexpected rule order: %+v", got)
+	}
+}
+
+func TestAcceptedAccessPolicies_ConflictedPolicyNotEnforcedOnOtherTargets(t *testing.T) {
+	t0 := metav1.Unix(1000, 0)
+	t1 := metav1.Unix(2000, 0)
+	older := cfv1alpha1.CloudflareAccessPolicy{
+		Name: "older", Namespace: "default", CreationTimestamp: t0,
+		Spec: cfv1alpha1.CloudflareAccessPolicySpec{
+			TargetRefs: []gwapiv1.LocalPolicyTargetReference{{Group: gwapiv1.GroupName, Kind: "HTTPRoute", Name: "r1"}},
+			TeamName:   "team-old",
+			Required:   true,
+		},
+	}
+	newer := cfv1alpha1.CloudflareAccessPolicy{
+		Name: "newer", Namespace: "default", CreationTimestamp: t1,
+		Spec: cfv1alpha1.CloudflareAccessPolicySpec{
+			TargetRefs: []gwapiv1.LocalPolicyTargetReference{
+				{Group: gwapiv1.GroupName, Kind: "HTTPRoute", Name: "r1"},
+				{Group: gwapiv1.GroupName, Kind: "HTTPRoute", Name: "r2"},
+			},
+			TeamName: "team-new",
+			Required: true,
+		},
+	}
+
+	valid := map[string]bool{
+		targetKey("default", "HTTPRoute", "r1"): true,
+		targetKey("default", "HTTPRoute", "r2"): true,
+	}
+	accepted := acceptedAccessPolicies([]cfv1alpha1.CloudflareAccessPolicy{older, newer}, valid)
+	if len(accepted) != 1 || accepted[0].Name != "older" {
+		t.Fatalf("expected only older policy accepted, got %+v", accepted)
+	}
+}
+
+func TestResolveTunnelConfig_UnsupportedGatewayClassParametersRef(t *testing.T) {
+	gc := makeGatewayClass()
+	gc.Spec.ParametersRef = &gwapiv1.ParametersReference{
+		Group: "other.example.com",
+		Kind:  "OtherConfig",
+		Name:  "cfg",
+	}
+	gw := makeGateway("test-gw", "default")
+	r := &GatewayReconciler{Client: fake.NewClientBuilder().WithScheme(testScheme()).Build()}
+
+	_, ok, msg := r.resolveTunnelConfig(context.Background(), gw, gc)
+	if ok || msg == "" {
+		t.Fatalf("expected classParamsOK=false for unsupported parametersRef, got ok=%v msg=%q", ok, msg)
 	}
 }

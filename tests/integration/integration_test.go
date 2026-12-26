@@ -242,7 +242,8 @@ func (m *mockCloudflareClient) ApplyDNSChanges(_ context.Context, zoneID string,
 func (m *mockCloudflareClient) getLastIngress(gatewayName string) []cfclient.IngressRule {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]cfclient.IngressRule(nil), m.lastIngress["tunnel-default-"+gatewayName]...)
+	name := controller.TunnelName(&gwapiv1.Gateway{Name: gatewayName, Namespace: "default"})
+	return append([]cfclient.IngressRule(nil), m.lastIngress["tunnel-"+name]...)
 }
 
 // ---------------------------------------------------------------------------
@@ -1517,7 +1518,7 @@ func TestIntegration_ControllerLoop(t *testing.T) {
 		requireEventually(t, func() bool {
 			records := mock.dnsRecordsFor("zone-dns")
 			return len(records) == 1 && records[0].Name == "app.dnsmgmt.test" &&
-				records[0].Content == "tunnel-default-integ-gw-dns.cfargotunnel.com" &&
+				records[0].Content == "tunnel-"+controller.TunnelName(gw)+".cfargotunnel.com" &&
 				records[0].Proxied && records[0].Comment == "cloudflared-gateway:owner="+string(gw.UID)
 		}, 10*time.Second, 100*time.Millisecond, "create an owned proxied CNAME for the listener-matched hostname")
 

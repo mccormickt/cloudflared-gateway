@@ -216,10 +216,14 @@ func addAffectedTargets(affected map[string]bool, policyNS string, refs []gwapiv
 // routeKinds are the route target kinds an inherited policy can be overridden at.
 var routeKinds = []string{"HTTPRoute", "GRPCRoute", "TLSRoute", "TCPRoute"}
 
-// targetsAnyRoute reports whether any targetRef points at a route kind.
-func targetsAnyRoute(refs []gwapiv1.LocalPolicyTargetReference) bool {
+// targetsAnyAttachedRoute reports whether any targetRef points at a route kind
+// that is currently attached to this Gateway (present in valid).
+func targetsAnyAttachedRoute(policyNS string, refs []gwapiv1.LocalPolicyTargetReference, valid map[string]bool) bool {
 	for _, ref := range refs {
-		if slices.Contains(routeKinds, string(ref.Kind)) {
+		if string(ref.Group) != gwapiv1.GroupName {
+			continue
+		}
+		if slices.Contains(routeKinds, string(ref.Kind)) && valid[targetKey(policyNS, string(ref.Kind), string(ref.Name))] {
 			return true
 		}
 	}
@@ -232,10 +236,31 @@ type policyTarget struct {
 	refs []gwapiv1.LocalPolicyTargetReference
 }
 
-// evaluatePolicyAcceptance applies the GEP-713 acceptance/conflict rule for one
-// policy against its peers in the same namespace, restricted to the targets
-// valid for the current Gateway.
-func evaluatePolicyAcceptance(self policyTarget, all []policyTarget, valid map[string]bool) (bool, string, string) {
+// buildPolicyWinners computes the oldest winning policy per valid target key
+// (namespace/kind/name) in O(P) time.
+func buildPolicyWinners(all []policyTarget, valid map[string]bool) map[string]metav1.Object {
+	winners := make(map[string]metav1.Object)
+	for _, pt := range all {
+		ns := pt.obj.GetNamespace()
+		for _, ref := range pt.refs {
+			if string(ref.Group) != gwapiv1.GroupName {
+				continue
+			}
+			key := targetKey(ns, string(ref.Kind), string(ref.Name))
+			if !valid[key] {
+				continue
+			}
+			if cur, exists := winners[key]; !exists || policyOlderThan(pt.obj, cur) {
+				winners[key] = pt.obj
+			}
+		}
+	}
+	return winners
+}
+
+// evaluatePolicyAcceptanceWithWinners evaluates one policy against precomputed
+// per-target winners in O(len(self.refs)) time.
+func evaluatePolicyAcceptanceWithWinners(self policyTarget, winners map[string]metav1.Object, valid map[string]bool) (bool, string, string) {
 	selfNS := self.obj.GetNamespace()
 	matchedValid := false
 	for _, ref := range self.refs {
@@ -247,22 +272,21 @@ func evaluatePolicyAcceptance(self policyTarget, all []policyTarget, valid map[s
 			continue
 		}
 		matchedValid = true
-		for _, other := range all {
-			if other.obj.GetNamespace() != selfNS {
-				continue
-			}
-			if other.obj.GetName() == self.obj.GetName() {
-				continue
-			}
-			if targetsResource(other.refs, gwapiv1.GroupName, string(ref.Kind), string(ref.Name)) && policyOlderThan(other.obj, self.obj) {
-				return false, "Conflicted", "conflicted by an older policy targeting " + key
-			}
+		if winner := winners[key]; winner != nil && (winner.GetName() != self.obj.GetName() || winner.GetNamespace() != selfNS) {
+			return false, "Conflicted", "conflicted by an older policy targeting " + key
 		}
 	}
 	if !matchedValid {
 		return false, "TargetNotFound", "no targetRef matches the Gateway or an attached route"
 	}
 	return true, "Accepted", "Policy is accepted"
+}
+
+// evaluatePolicyAcceptance applies the GEP-713 acceptance/conflict rule for one
+// policy against its peers in the same namespace, restricted to the targets
+// valid for the current Gateway.
+func evaluatePolicyAcceptance(self policyTarget, all []policyTarget, valid map[string]bool) (bool, string, string) {
+	return evaluatePolicyAcceptanceWithWinners(self, buildPolicyWinners(all, valid), valid)
 }
 
 // policyOlderThan reports whether policy a should win over b under the GEP-713

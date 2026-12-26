@@ -7,6 +7,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -25,11 +26,11 @@ func TunnelSecretName(gwName string) string {
 }
 
 // EnsureTunnelSecret ensures a K8s Secret exists with a valid 32-byte tunnel secret.
-// Returns the secret bytes, whether the secret was regenerated, and any error.
-// When the Secret already exists without the controller's cache-scoping label
-// (e.g. after upgrading from an earlier release), apiReader is used to adopt and
-// label it.
-func EnsureTunnelSecret(ctx context.Context, c client.Client, apiReader client.Reader, gw *gwapiv1.Gateway) ([]byte, bool, error) {
+// Returns the up-to-date Secret object, the secret bytes, whether the secret was
+// regenerated, and any error. When the Secret already exists without the
+// controller's cache-scoping label, apiReader is used to adopt, label, and set
+// its controller OwnerReference.
+func EnsureTunnelSecret(ctx context.Context, c client.Client, apiReader client.Reader, gw *gwapiv1.Gateway) (*v1.Secret, []byte, bool, error) {
 	if apiReader == nil {
 		apiReader = c
 	}
@@ -40,12 +41,12 @@ func EnsureTunnelSecret(ctx context.Context, c client.Client, apiReader client.R
 	err := c.Get(ctx, nn, &existing)
 	if err != nil {
 		if !errors.IsNotFound(err) {
-			return nil, false, fmt.Errorf("getting tunnel secret: %w", err)
+			return nil, nil, false, fmt.Errorf("getting tunnel secret: %w", err)
 		}
 
 		secret, err := generateTunnelSecret()
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 
 		newSecret := &v1.Secret{
@@ -59,19 +60,17 @@ func EnsureTunnelSecret(ctx context.Context, c client.Client, apiReader client.R
 			},
 		}
 		if err := controllerutil.SetControllerReference(gw, newSecret, c.Scheme()); err != nil {
-			return nil, false, fmt.Errorf("setting controller reference on tunnel secret: %w", err)
+			return nil, nil, false, fmt.Errorf("setting controller reference on tunnel secret: %w", err)
 		}
 		if err := c.Create(ctx, newSecret); err != nil {
 			if !errors.IsAlreadyExists(err) {
-				return nil, false, fmt.Errorf("creating tunnel secret: %w", err)
+				return nil, nil, false, fmt.Errorf("creating tunnel secret: %w", err)
 			}
-			// Secret exists in the cluster without the managed-by cache label; read
-			// directly from the API server and adopt it into the scoped cache.
 			if err := apiReader.Get(ctx, nn, &existing); err != nil {
-				return nil, false, fmt.Errorf("getting existing tunnel secret: %w", err)
+				return nil, nil, false, fmt.Errorf("getting existing tunnel secret: %w", err)
 			}
 		} else {
-			return secret, false, nil
+			return newSecret, secret, false, nil
 		}
 	}
 
@@ -83,20 +82,26 @@ func EnsureTunnelSecret(ctx context.Context, c client.Client, apiReader client.R
 		existing.Labels[ManagedByLabelKey] = ManagedByLabelValue
 		needsUpdate = true
 	}
+	if !metav1.IsControlledBy(&existing, gw) {
+		if err := controllerutil.SetControllerReference(gw, &existing, c.Scheme()); err != nil {
+			return nil, nil, false, fmt.Errorf("setting controller reference on adopted tunnel secret: %w", err)
+		}
+		needsUpdate = true
+	}
 
 	data, ok := existing.Data[tunnelSecretKey]
 	if ok && len(data) == secretSize {
 		if needsUpdate {
 			if err := c.Update(ctx, &existing); err != nil {
-				return nil, false, fmt.Errorf("labeling tunnel secret: %w", err)
+				return nil, nil, false, fmt.Errorf("updating adopted tunnel secret: %w", err)
 			}
 		}
-		return data, false, nil
+		return &existing, data, false, nil
 	}
 
 	secret, err := generateTunnelSecret()
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
 	if existing.Data == nil {
@@ -104,31 +109,26 @@ func EnsureTunnelSecret(ctx context.Context, c client.Client, apiReader client.R
 	}
 	existing.Data[tunnelSecretKey] = secret
 	if err := c.Update(ctx, &existing); err != nil {
-		return nil, false, fmt.Errorf("updating tunnel secret: %w", err)
+		return nil, nil, false, fmt.Errorf("updating tunnel secret: %w", err)
 	}
-	return secret, true, nil
+	return &existing, secret, true, nil
 }
 
-// StoreTunnelToken stores the assembled tunnel token in the Secret when it differs
-// from the currently stored value.
-func StoreTunnelToken(ctx context.Context, c client.Client, namespace, secretName, token string) error {
-	nn := types.NamespacedName{Name: secretName, Namespace: namespace}
-
-	var secret v1.Secret
-	if err := c.Get(ctx, nn, &secret); err != nil {
-		return fmt.Errorf("getting secret for token storage: %w", err)
-	}
-
+// StoreTunnelToken patches the assembled tunnel token onto secret when it differs
+// from the currently stored value, operating on the up-to-date Secret returned by
+// EnsureTunnelSecret to avoid informer cache lag.
+func StoreTunnelToken(ctx context.Context, c client.Client, secret *v1.Secret, token string) error {
 	if string(secret.Data[tunnelTokenKey]) == token {
 		return nil
 	}
 
+	orig := secret.DeepCopy()
 	if secret.StringData == nil {
 		secret.StringData = make(map[string]string)
 	}
 	secret.StringData[tunnelTokenKey] = token
 
-	if err := c.Update(ctx, &secret); err != nil {
+	if err := c.Patch(ctx, secret, client.MergeFrom(orig)); err != nil {
 		return fmt.Errorf("storing tunnel token: %w", err)
 	}
 	return nil

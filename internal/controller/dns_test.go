@@ -296,7 +296,7 @@ func TestTeardownDNS_DeletesOnlyOwned(t *testing.T) {
 	mock.seedDNSRecord("z1", cfclient.DNSRecord{Name: "theirs.example.com", Type: "CNAME", Comment: "someone-else"})
 
 	r := &GatewayReconciler{CloudflareClient: mock, ManageDNS: true}
-	if err := r.teardownDNS(context.Background(), gw); err != nil {
+	if err := r.teardownDNS(context.Background(), gw, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -416,6 +416,43 @@ func TestReconcile_DNSFailureMarksProgrammedFalse(t *testing.T) {
 	}
 	if cond.Status != metav1.ConditionFalse || cond.Reason != "DNSNotReady" {
 		t.Errorf("Programmed = %v/%s, want False/DNSNotReady", cond.Status, cond.Reason)
+	}
+}
+
+func TestReconcile_DNSConflictRequeuesWithoutError(t *testing.T) {
+	scheme := testScheme()
+	gw := makeGateway("test-gw", "default")
+	gc := makeGatewayClass()
+	route := makeHTTPRoute("web", "default", "test-gw")
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(gw, gc, route).
+		WithStatusSubresource(gw, gc, route).
+		Build()
+	mock := newMockClient().withZones(cfclient.Zone{ID: "z1", Name: "example.com"})
+	mock.seedDNSRecord("z1", cfclient.DNSRecord{Name: "example.com", Type: "CNAME", Content: "other.net", Comment: "someone-else"})
+
+	r := &GatewayReconciler{
+		Client:           c,
+		CloudflareClient: mock,
+		ControllerName:   gwapiv1.GatewayController(ControllerName),
+		ManageDNS:        true,
+	}
+
+	res, err := r.Reconcile(context.Background(), reconcile.Request{Name: "test-gw", Namespace: "default"})
+	if err != nil {
+		t.Fatalf("expected nil error on DNS ownership conflict, got %v", err)
+	}
+	if res.RequeueAfter != dnsConflictRequeueAfter {
+		t.Errorf("RequeueAfter = %v, want %v", res.RequeueAfter, dnsConflictRequeueAfter)
+	}
+	var fetched gwapiv1.Gateway
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "test-gw", Namespace: "default"}, &fetched); err != nil {
+		t.Fatalf("get gateway: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(fetched.Status.Conditions, string(gwapiv1.GatewayConditionProgrammed))
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "DNSNotReady" {
+		t.Errorf("Programmed = %+v, want False/DNSNotReady", cond)
 	}
 }
 
