@@ -300,6 +300,9 @@ func translateXBackend(xb *apisxv1alpha1.XBackend, routeKind string) (cfclient.R
 		return cfclient.ResolvedBackend{}, reasonUnsupportedProtocol
 	}
 	host := string(xb.Spec.ExternalHostname.Hostname)
+	if host == "" {
+		return cfclient.ResolvedBackend{}, reasonUnsupportedProtocol
+	}
 	port := int(xb.Spec.Port.Number)
 	if port < 1 || port > 65535 {
 		return cfclient.ResolvedBackend{}, reasonInvalidBackendPort
@@ -380,6 +383,8 @@ func translateXBackend(xb *apisxv1alpha1.XBackend, routeKind string) (cfclient.R
 			}
 		case apisxv1alpha1.BackendTLSModeNone:
 			// Plain connection; scheme stays http (or tcp).
+		default:
+			return cfclient.ResolvedBackend{}, reasonUnsupportedProtocol
 		}
 	}
 

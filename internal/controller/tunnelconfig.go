@@ -28,22 +28,28 @@ func (r *GatewayReconciler) resolveTunnelConfig(ctx context.Context, gw *gwapiv1
 	var merged *cfv1alpha1.CloudflareTunnelConfigSpec
 
 	// GatewayClass-level default (cluster-wide). GatewayClass is cluster-scoped,
-	// so the ref must carry a namespace.
-	if ref := gc.Spec.ParametersRef; ref != nil && string(ref.Group) == cfv1alpha1.GroupVersion.Group && string(ref.Kind) == tunnelConfigKind {
-		ns := ""
-		if ref.Namespace != nil {
-			ns = string(*ref.Namespace)
-		}
-		if ns == "" {
+	// so the ref must match CloudflareTunnelConfig and carry a namespace.
+	if ref := gc.Spec.ParametersRef; ref != nil {
+		if string(ref.Group) != cfv1alpha1.GroupVersion.Group || string(ref.Kind) != tunnelConfigKind {
 			classParamsOK = false
-			classParamsMsg = fmt.Sprintf("parametersRef to CloudflareTunnelConfig %q requires a namespace", ref.Name)
-			logger.Error(fmt.Errorf("missing namespace"), "GatewayClass parametersRef requires a namespace", "gatewayClass", gc.Name, "name", ref.Name)
-		} else if cfg, err := r.fetchTunnelConfig(ctx, ns, ref.Name); err != nil {
-			classParamsOK = false
-			classParamsMsg = err.Error()
-			logger.Error(err, "Invalid GatewayClass parametersRef, using defaults", "gatewayClass", gc.Name)
+			classParamsMsg = fmt.Sprintf("unsupported parametersRef %s/%s: expected %s/%s", ref.Group, ref.Kind, cfv1alpha1.GroupVersion.Group, tunnelConfigKind)
+			logger.Error(fmt.Errorf("unsupported parametersRef"), "Unsupported GatewayClass parametersRef", "gatewayClass", gc.Name, "group", ref.Group, "kind", ref.Kind)
 		} else {
-			merged = cfg
+			ns := ""
+			if ref.Namespace != nil {
+				ns = string(*ref.Namespace)
+			}
+			if ns == "" {
+				classParamsOK = false
+				classParamsMsg = fmt.Sprintf("parametersRef to CloudflareTunnelConfig %q requires a namespace", ref.Name)
+				logger.Error(fmt.Errorf("missing namespace"), "GatewayClass parametersRef requires a namespace", "gatewayClass", gc.Name, "name", ref.Name)
+			} else if cfg, err := r.fetchTunnelConfig(ctx, ns, ref.Name); err != nil {
+				classParamsOK = false
+				classParamsMsg = err.Error()
+				logger.Error(err, "Invalid GatewayClass parametersRef, using defaults", "gatewayClass", gc.Name)
+			} else {
+				merged = cfg
+			}
 		}
 	}
 
